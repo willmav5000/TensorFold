@@ -37,6 +37,13 @@ pub fn tf_qk_rope(l: *const Launcher, src: C, kind: c_int, s_row: c_longlong, s_
     try l.go(l.op.qk_rope, dim(cdiv(@as(i64, rows) * heads, 8), 1, 1), dim(256, 1, 1), 0, s, &a);
 }
 
+pub fn tf_qk_mrope(l: *const Launcher, src: C, kind: c_int, s_row: c_longlong, s_head: c_int, weight: CF, eps: f32, rows: c_int, heads: c_int, width: c_int, rotary: c_int, theta: f32, pos: CI, rope3: CI, rope_n: c_int, delta: c_int, wide: F, cache: P, total: c_int, s: S) Error!void {
+    if (width > 512) return invalid("qk_mrope");
+    var a: Args = .{};
+    inline for (.{ ad(src), kind, s_row, s_head, ad(weight), eps, rows, heads, width, rotary, theta, ad(pos), ad(rope3), rope_n, delta, ad(wide), ad(cache), total }) |v| try a.add(v);
+    try l.go(l.op.qk_mrope, dim(cdiv(@as(i64, rows) * heads, 8), 1, 1), dim(256, 1, 1), 0, s, &a);
+}
+
 pub fn tf_rope_decode(l: *const Launcher, x: CF, y: F, rows: c_int, width: c_int, rotary: c_int, pos: c_int, theta: f32, s: S, pos_dev: CI, per: c_int) Error!void {
     var a: Args = .{};
     try a.add(ad(x));

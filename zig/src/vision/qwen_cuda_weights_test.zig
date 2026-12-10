@@ -68,6 +68,16 @@ test "Qwen tower weights: indexed MLX fallback and sharded HF preserve every ten
     try matching(true);
 }
 
+test "Qwen tower weights: model.vision_tower. with flat 2D patch_embed matches HF bytes" {
+    for ([_]bool{ false, true }) |indexed| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try fixture.write(tmp, .{ .model_tower = true, .flat_patch = true, .indexed = indexed });
+        var buf: [96]u8 = undefined;
+        try run(std.testing.allocator, try fixture.directory(tmp, &buf), null);
+    }
+}
+
 test "Qwen tower weights: malformed selected shape and dtype fail without a fallback" {
     for ([_]fixture.Options{ .{ .hf = true, .wrong_dtype = true }, .{ .hf = true, .wrong_patch_shape = true }, .{ .wrong_dtype = true }, .{ .wrong_patch_shape = true } }) |options| {
         var tmp = std.testing.tmpDir(.{});

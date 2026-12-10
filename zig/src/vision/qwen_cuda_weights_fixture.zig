@@ -78,6 +78,8 @@ pub const tensors = [_]Tensor{
 };
 pub const Options = struct {
     hf: bool = false,
+    model_tower: bool = false,
+    flat_patch: bool = false,
     indexed: bool = false,
     missing: ?usize = null,
     wrong_dtype: bool = false,
@@ -113,7 +115,7 @@ fn appendTensor(a: std.mem.Allocator, header: *std.ArrayList(u8), data: *std.Arr
     try data.resize(a, begin + size);
     for (0..count(shape)) |i| {
         var stored = i;
-        if (id == 0 and hf and shape.len == 5 and shape[1] == 3) {
+        if (id == 0 and hf and ((shape.len == 5 and shape[1] == 3) or (shape.len == 2 and shape[1] == 1536))) {
             const output = i / 1536;
             const channel = (i / 512) % 3;
             const time_y_x = i % 512;
@@ -130,19 +132,25 @@ fn shard(tmp: std.testing.TmpDir, name: []const u8, options: Options, parity: ?u
     var data: std.ArrayList(u8) = .empty;
     defer data.deinit(a);
     try header.append(a, '{');
+    const prefix = if (options.hf) "model.visual." else if (options.model_tower) "model.vision_tower." else "vision_tower.";
     for (tensors, 0..) |tensor, i| {
         if (options.missing == i or (parity != null and i % 2 != parity.?)) continue;
-        const full = try std.fmt.allocPrint(a, "{s}{s}", .{ if (options.hf) "model.visual." else "vision_tower.", tensor.suffix });
+        const full = try std.fmt.allocPrint(a, "{s}{s}", .{ prefix, tensor.suffix });
         defer a.free(full);
-        const patch_shape: []const usize = if (options.hf)
+        const patch_shape: []const usize = if (options.flat_patch)
+            &.{ 2, 1536 }
+        else if (options.hf)
             (if (options.wrong_patch_shape) &.{ 2, 3, 2, 8, 32 } else &.{ 2, 3, 2, 16, 16 })
         else
             (if (options.wrong_patch_shape) &.{ 2, 2, 16, 8, 6 } else tensor.shape);
         const shape = if (i == 0) patch_shape else tensor.shape;
-        try appendTensor(a, &header, &data, full, shape, if (options.wrong_dtype and i == 0) "F16" else "BF16", i, options.hf);
+        try appendTensor(a, &header, &data, full, shape, if (options.wrong_dtype and i == 0) "F16" else "BF16", i, options.hf or options.flat_patch);
     }
     if (parity == null or parity.? == 0) {
-        if (options.extra) try appendTensor(a, &header, &data, if (options.hf) "model.visual.extra" else "vision_tower.extra", &.{1}, "BF16", 22, false);
+        if (options.extra) {
+            var eb: [64]u8 = undefined;
+            try appendTensor(a, &header, &data, try std.fmt.bufPrint(&eb, "{s}extra", .{prefix}), &.{1}, "BF16", 22, false);
+        }
         if (options.mixed) try appendTensor(a, &header, &data, "vision_tower.patch_embed.proj.weight", &.{ 2, 2, 16, 16, 3 }, "BF16", 0, false);
         try appendTensor(a, &header, &data, "language_model.unrelated", &.{1}, "BF16", 23, false);
     }
@@ -165,8 +173,9 @@ pub fn write(tmp: std.testing.TmpDir, options: Options) !void {
     var map: std.ArrayList(u8) = .empty;
     defer map.deinit(a);
     try map.appendSlice(a, "{\"weight_map\":{");
+    const prefix = if (options.hf) "model.visual." else if (options.model_tower) "model.vision_tower." else "vision_tower.";
     for (tensors, 0..) |tensor, i| {
-        const entry = try std.fmt.allocPrint(a, "{s}\"{s}{s}\":\"model-0000{d}-of-00002.safetensors\"", .{ if (i == 0) "" else ",", if (options.hf) "model.visual." else "vision_tower.", tensor.suffix, i % 2 + 1 });
+        const entry = try std.fmt.allocPrint(a, "{s}\"{s}{s}\":\"model-0000{d}-of-00002.safetensors\"", .{ if (i == 0) "" else ",", prefix, tensor.suffix, i % 2 + 1 });
         defer a.free(entry);
         try map.appendSlice(a, entry);
     }

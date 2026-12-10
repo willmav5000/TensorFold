@@ -3,6 +3,7 @@ const std = @import("std");
 const core = @import("core");
 const dequant = @import("qwen_cuda_dequant.zig");
 const mlx_prefix = "vision_tower.";
+const mlx_model_prefix = "model.vision_tower.";
 const hf_prefix = "model.visual.";
 pub const patch = 16;
 pub const temporal = 2;
@@ -20,16 +21,17 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, c: anytype, sin
 const Reader = struct {
     ck: core.Checkpoint,
     prefix: []const u8,
-    hf: bool,
 
     fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Reader {
-        var ck = try core.Checkpoint.openModelPrefix(gpa, io, dir, hf_prefix);
-        const hf = ck.has(hf_prefix ++ "patch_embed.proj.weight");
-        if (!hf) {
+        const prefixes = [_][]const u8{ hf_prefix, mlx_prefix, mlx_model_prefix };
+        for (prefixes, 0..) |prefix, i| {
+            var ck = try core.Checkpoint.openModelPrefix(gpa, io, dir, prefix);
+            var buf: [64]u8 = undefined;
+            const probe = try std.fmt.bufPrint(&buf, "{s}patch_embed.proj.weight", .{prefix});
+            if (ck.has(probe) or i + 1 == prefixes.len) return .{ .ck = ck, .prefix = prefix };
             core.checkpoint.cache.close(&ck);
-            ck = try core.Checkpoint.openModelPrefix(gpa, io, dir, mlx_prefix);
         }
-        return .{ .ck = ck, .prefix = if (hf) hf_prefix else mlx_prefix, .hf = hf };
+        unreachable;
     }
 
     fn get(r: *Reader, sink: anytype, name: []const u8, shape: []const usize) !u64 {
@@ -87,18 +89,28 @@ const Reader = struct {
         const hidden = c.hidden;
         const intermediate = c.intermediate;
         const merged = c.merged();
-        if (r.hf) { // HF: [hidden, C, T, P, P] already, uploaded as stored
-            const tn = try r.ck.expect(hf_prefix ++ "patch_embed.proj.weight", .bf16, &.{ hidden, channels, temporal, patch, patch });
-            sink.patch_w = try sink.put(tn.bytes);
-        } else { // [hidden, T, P, P, C] as stored (MLX) to [hidden, C, T, P, P]
-            const tn = try r.ck.expect(mlx_prefix ++ "patch_embed.proj.weight", .bf16, &.{ hidden, temporal, patch, patch, channels });
+        var pb: [64]u8 = undefined;
+        const patch_name = try std.fmt.bufPrint(&pb, "{s}patch_embed.proj.weight", .{r.prefix});
+        const patch_tn = try r.ck.get(patch_name);
+        if (patch_tn.is(.bf16, &.{ hidden, channels, temporal, patch, patch }) or patch_tn.is(.bf16, &.{ hidden, patch_width })) {
+            // HF 5D [hidden, C, T, P, P] or MLX flat 2D [hidden, C*T*P*P]: already in kernel order.
+            sink.patch_w = try sink.put(patch_tn.bytes);
+        } else if (patch_tn.is(.bf16, &.{ hidden, temporal, patch, patch, channels })) {
+            // MLX 5D [hidden, T, P, P, C] transposed to [hidden, C, T, P, P].
             const host = try gpa.alloc(u16, hidden * patch_width);
             defer gpa.free(host);
-            const stored: []align(1) const u16 = std.mem.bytesAsSlice(u16, tn.bytes);
+            const stored: []align(1) const u16 = std.mem.bytesAsSlice(u16, patch_tn.bytes);
             for (0..hidden) |o| for (0..channels) |ch| for (0..temporal) |tt| for (0..patch) |y| for (0..patch) |x| {
                 host[o * patch_width + ((ch * temporal + tt) * patch + y) * patch + x] = stored[(((o * temporal + tt) * patch + y) * patch + x) * channels + ch];
             };
             sink.patch_w = try sink.put(std.mem.sliceAsBytes(host));
+        } else {
+            const want: []const usize = if (std.mem.eql(u8, r.prefix, hf_prefix))
+                &.{ hidden, channels, temporal, patch, patch }
+            else
+                &.{ hidden, temporal, patch, patch, channels };
+            _ = try r.ck.expect(patch_name, .bf16, want);
+            unreachable;
         }
         sink.patch_b = try r.get(sink, "patch_embed.proj.bias", &.{hidden});
         sink.pos = try r.get(sink, "pos_embed.weight", &.{ grid_side * grid_side, hidden });

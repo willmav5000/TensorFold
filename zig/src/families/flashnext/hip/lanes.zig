@@ -11,6 +11,7 @@ const head_mod = @import("head.zig");
 const draft_batch = @import("draft_batch.zig");
 const load = @import("load.zig");
 const worker = @import("worker.zig");
+const vision = @import("vision.zig");
 const snapshot = @import("snapshot.zig");
 const states = @import("lanes_states.zig");
 const lanes_taps = @import("lanes_taps.zig");
@@ -52,6 +53,12 @@ pub const Lane = struct {
     id: u32 = 0,
     /// First position recorded in `caches.tap` (the prompt-cache resume point, or 0 for a fresh lane).
     tapped_from: usize = 0,
+    /// Request-owned encoded image/video features and 3D M-RoPE table (null for text-only streams).
+    media: ?vision.Media = null,
+
+    pub fn mediaView(l: *const Lane) ?vision.MediaView {
+        return if (l.media) |*m| m.view() else null;
+    }
 };
 
 pub const Fx = struct {
@@ -189,6 +196,7 @@ pub const Fx = struct {
         f.e.stream.synchronize() catch {};
         if (f.e.tail) |*t| t.clear();
         f.e.unlease(l.caches);
+        if (l.media) |*m| m.deinit();
         if (l.head) |*h| h.deinit(f.gpa);
         l.streams.free();
         if (l.first_row) |row| f.gpa.free(row);
@@ -243,6 +251,7 @@ pub const Fx = struct {
         const total = prompt.len + s.max_new + cache.max_window + 1;
         if (prompt.len == 0 or total > f.e.o.capacity) return error.PromptTooLong;
         for (prompt) |t| if (t >= f.e.cfg.vocab) return error.InvalidToken; // before the other ranks hear the prompt
+        if (s.images.len != 0 and f.e.vision == null) return error.VisionNotLoaded;
         const gop = try f.lanes.getOrPut(f.gpa, s);
         if (gop.found_existing) f.free(gop.value_ptr.*);
         errdefer f.lanes.removeByPtr(gop.key_ptr);
@@ -267,28 +276,54 @@ pub const Fx = struct {
         lane.* = .{ .caches = caches, .head = head, .streams = streams, .fill = .{ .at = 0 }, .id = f.next_id };
         f.next_id += 1;
         gop.value_ptr.* = lane;
+        errdefer {
+            if (f.lanes.fetchRemove(s)) |kv| {
+                if (f.link != null) f.send(&.{ @backingInt(worker.Op.release), kv.value.id }) catch {};
+                f.free(kv.value);
+            }
+        }
         if (f.link != null) try f.send(&.{ @backingInt(worker.Op.begin), lane.id, slot });
         const fill = &lane.fill.?;
         fill.count = @min(s.reuse.marks.len, fill.stops.len);
         for (s.reuse.marks[0..fill.count], 0..) |mk, i| fill.stops[i] = mk;
-        if (s.reuse.saved) |saved| {
-            const kept: *snapshot.Saved = @ptrCast(@alignCast(saved));
-            if (kept.at != s.reuse.at or kept.at == 0 or kept.at >= prompt.len) {
-                s.reuse_failed = true;
-            } else {
-                states.restore(f, s, saved) catch |err| switch (err) {
-                    error.RestoreRefused, error.SnapshotTooLong, error.UnknownSnapshot => {
-                        s.reuse_failed = true;
-                        s.reuse_error = err;
-                    },
-                    else => return err,
-                };
-                if (!s.reuse_failed) fill.at = kept.at;
-            }
+        if (f.link == null) try f.restoreKept(s, lane, prompt);
+        if (s.images.len != 0) {
+            const v = e.vision.?;
+            const from = if (f.link == null) fill.at else 0;
+            lane.media = try v.state(prompt, s.images, from, s.cancel_check);
+            if (f.link != null) try f.sendMedia(lane);
         }
+        if (f.link != null) try f.restoreKept(s, lane, prompt);
         lane.tapped_from = fill.at;
         s.cached = @intCast(fill.at);
         return lane;
+    }
+
+    fn restoreKept(f: *Fx, s: *lanes.Stream, lane: *Lane, prompt: []const u32) !void {
+        const saved = s.reuse.saved orelse return;
+        const kept: *snapshot.Saved = @ptrCast(@alignCast(saved));
+        if (kept.at != s.reuse.at or kept.at == 0 or kept.at >= prompt.len) {
+            s.reuse_failed = true;
+            return;
+        }
+        states.restore(f, s, saved) catch |err| switch (err) {
+            error.RestoreRefused, error.SnapshotTooLong, error.UnknownSnapshot => {
+                s.reuse_failed = true;
+                s.reuse_error = err;
+            },
+            else => return err,
+        };
+        if (!s.reuse_failed) lane.fill.?.at = kept.at;
+    }
+
+    fn sendMedia(f: *Fx, lane: *Lane) !void {
+        const m = &lane.media.?;
+        f.msg.clearRetainingCapacity();
+        try f.msg.appendSlice(f.gpa, &.{ @backingInt(worker.Op.media), lane.id, @intCast(m.plan.src.len), @intCast(m.plan.runs.len) });
+        for (m.plan.runs) |r| try f.msg.appendSlice(f.gpa, &.{ r.at, r.gh, r.gw });
+        try f.send(f.msg.items);
+        try f.e.comm.?.broadcast(m.features.base(), m.features.base(), m.plan.rows * m.width, .bf16, 0, f.e.stream.handle);
+        try f.e.stream.synchronize();
     }
 
     /// One prompt chunk on the 64-row grid; the head absorbs its rows; the last draws the first token. `_: u32`.
@@ -333,14 +368,15 @@ pub const Fx = struct {
             try f.msg.appendSlice(f.gpa, prompt[at..to]);
             try f.send(f.msg.items);
         }
-        const out = try e.promptMarked(&lane.caches, prompt[at..to], marks[0..n_marks]);
+        const mv = lane.mediaView();
+        const out = try e.promptWith(&lane.caches, prompt[at..to], marks[0..n_marks], mv);
         const rows = to - at;
         const row_bytes = m.dims.wide() * m.act.size();
         if (lane.head) |*hc| {
             // the head's keys for every prompt row with a next token (the last waits for the first draw)
             const n = if (last) rows - 1 else rows;
             if (n > 0) {
-                const seg = [_]forward.Seg{.{ .c = hc, .tokens = prompt[at + 1 ..][0..n], .pos = at }};
+                const seg = [_]forward.Seg{.{ .c = hc, .tokens = prompt[at + 1 ..][0..n], .pos = at, .media = mv }};
                 _ = try head_mod.run(e.ops(&e.arena), true, m, &e.host, &seg, out.streams, f.ones);
             }
         }
@@ -430,7 +466,7 @@ pub const Fx = struct {
             if (w.held > 0) @memcpy(tokens[i][1..n], lane.held[0..w.held]) else @memcpy(tokens[i][1..n], w.tokens);
             const len = lane.caches.len;
             for (w.positions, 0..) |p, r| if (p != len + 1 + r) return error.PositionMismatch;
-            segs[i] = .{ .c = &lane.caches, .tokens = tokens[i][0..n], .pos = len };
+            segs[i] = .{ .c = &lane.caches, .tokens = tokens[i][0..n], .pos = len, .media = lane.mediaView() };
             total += n;
             if (f.link != null) {
                 try f.msg.appendSlice(f.gpa, &.{ lane.id, @intCast(n) });

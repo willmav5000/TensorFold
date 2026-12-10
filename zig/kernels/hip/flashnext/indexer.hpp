@@ -42,6 +42,41 @@ tf_fn_idx_pool(const void* raw, void* pooled, const float* scale, int kind, int 
     store(pooled, kind, slot * dims + d, rounded(y, kind));
 }
 
+// Block b with interleaved [11, 11, 10] 3D M-RoPE at its first key position b * ratio (or b * ratio + delta).
+extern "C" __global__ void __launch_bounds__(kFnThreads)
+tf_fn_idx_pool_mrope(const void* raw, void* pooled, const float* scale, int kind, int first, const int* pos,
+                     const int* rope3, int rope_n, int delta, int dims, int ratio, int rotary, float theta, float eps) {
+    __shared__ float scratch[kFnWaves];
+    __shared__ float normed[kFnThreads];
+    const int end = pos ? pos[blockIdx.x] + 1 : 0;
+    if (pos && end % ratio != 0) return;
+    const int b = pos ? end / ratio - 1 : first + blockIdx.x, d = threadIdx.x;
+    const long long slot = pos ? b : blockIdx.x;
+    float x = 0.f;
+    if (d < dims) {
+        float m = 0.f;
+        for (int k = 0; k < ratio; ++k) m += load(raw, kind, (static_cast<long long>(b) * ratio + k) * dims + d);
+        x = rounded(m / static_cast<float>(ratio), kind);
+    }
+    const float rinv = rsqrtf(fn_block_sum(x * x, scratch) / static_cast<float>(dims) + eps);
+    if (d < dims) normed[d] = rounded(x * rinv * scale[d], kind);
+    __syncthreads();
+    if (d >= dims) return;
+    const int half = rotary >> 1;
+    float y = normed[d];
+    if (d < rotary) {
+        const int f = d < half ? d : d - half;
+        const int axis = f % 3;
+        const int p0 = b * ratio;
+        const int rp = p0 < rope_n ? rope3[static_cast<long long>(axis) * rope_n + p0] : p0 + delta;
+        const float freq = 1.f / powf(theta, static_cast<float>(f) / static_cast<float>(half));
+        const float ang = static_cast<float>(rp) * freq;
+        const float c = cosf(ang), s = sinf(ang);
+        y = d < half ? normed[f] * c - normed[f + half] * s : normed[f] * s + normed[f + half] * c;
+    }
+    store(pooled, kind, slot * dims + d, rounded(y, kind));
+}
+
 // Wave w of block (x, y) scores block 8 x + w for rows 8 y ..: the sum over heads of relu(q . key) / sqrt(dims).
 extern "C" __global__ void __launch_bounds__(kFnThreads)
 tf_fn_idx_scores(const float* q, const void* pooled, const int* complete, float* scores, int kind, int rows, int heads,

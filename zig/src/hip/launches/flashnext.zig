@@ -30,6 +30,7 @@ pub const Fns = struct {
     ple_conv: Function,
     ngram_ids: Function,
     idx_pool: Function,
+    idx_pool_mrope: Function,
     idx_scores: Function,
     idx_select: Function,
     sparse_parts: [3]Function, // groups of up to 6, up to 8, and up to 12 query heads
@@ -48,6 +49,7 @@ pub const Fns = struct {
             .ple_conv = try m.function("tf_fn_ple_conv"),
             .ngram_ids = try m.function("tf_fn_ngram_ids"),
             .idx_pool = try m.function("tf_fn_idx_pool"),
+            .idx_pool_mrope = try m.function("tf_fn_idx_pool_mrope"),
             .idx_scores = try m.function("tf_fn_idx_scores"),
             .idx_select = try m.function("tf_fn_idx_select"),
             .sparse_parts = .{ try m.function("tf_fn_sparse_parts6"), try m.function("tf_fn_sparse_parts8"), try m.function("tf_fn_sparse_parts12") },
@@ -280,73 +282,39 @@ pub fn ngramIds(
 }
 
 /// Blocks first .. first + blocks of the raw indexer keys, pooled, normed and rotated into `pooled`.
-pub fn idxPool(
-    l: *const Launcher,
-    raw: C,
-    pooled: P,
-    scale: CF,
-    kind: c_int,
-    first: c_int,
-    blocks: c_int,
-    dims: c_int,
-    ratio: c_int,
-    rotary: c_int,
-    theta: f32,
-    eps: f32,
-    s: S,
-) Error!void {
+pub fn idxPool(l: *const Launcher, raw: C, pooled: P, scale: CF, kind: c_int, first: c_int, blocks: c_int, dims: c_int, ratio: c_int, rotary: c_int, theta: f32, eps: f32, s: S) Error!void {
     if (blocks == 0) return;
     if (dims > threads) return util.invalid("idxPool");
     var a: Args = .{};
-    inline for (.{
-        ad(raw),
-        ad(pooled),
-        ad(scale),
-        kind,
-        first,
-        @as(u64, 0),
-        dims,
-        ratio,
-        rotary,
-        theta,
-        eps,
-    }) |v| try a.add(v);
+    inline for (.{ ad(raw), ad(pooled), ad(scale), kind, first, @as(u64, 0), dims, ratio, rotary, theta, eps }) |v| try a.add(v);
     try l.go(l.fnx.idx_pool, dim(blocks, 1, 1), dim(threads, 1, 1), 0, s, &a);
 }
 
 /// The blocks `rows` rows at device positions `pos` complete, pooled into their slots of `pooled` (all blocks').
-pub fn idxPoolAt(
-    l: *const Launcher,
-    raw: C,
-    pooled: P,
-    scale: CF,
-    kind: c_int,
-    pos: CI,
-    rows: c_int,
-    dims: c_int,
-    ratio: c_int,
-    rotary: c_int,
-    theta: f32,
-    eps: f32,
-    s: S,
-) Error!void {
+pub fn idxPoolAt(l: *const Launcher, raw: C, pooled: P, scale: CF, kind: c_int, pos: CI, rows: c_int, dims: c_int, ratio: c_int, rotary: c_int, theta: f32, eps: f32, s: S) Error!void {
     if (rows == 0) return;
     if (dims > threads) return util.invalid("idxPoolAt");
     var a: Args = .{};
-    inline for (.{
-        ad(raw),
-        ad(pooled),
-        ad(scale),
-        kind,
-        @as(c_int, 0),
-        ad(pos),
-        dims,
-        ratio,
-        rotary,
-        theta,
-        eps,
-    }) |v| try a.add(v);
+    inline for (.{ ad(raw), ad(pooled), ad(scale), kind, @as(c_int, 0), ad(pos), dims, ratio, rotary, theta, eps }) |v| try a.add(v);
     try l.go(l.fnx.idx_pool, dim(rows, 1, 1), dim(threads, 1, 1), 0, s, &a);
+}
+
+/// `idxPool` with interleaved [11, 11, 10] 3D M-RoPE (`rope3`, `rope_n`, `delta`).
+pub fn idxPoolMrope(l: *const Launcher, raw: C, pooled: P, scale: CF, kind: c_int, first: c_int, blocks: c_int, rope3: CI, rope_n: c_int, delta: c_int, dims: c_int, ratio: c_int, rotary: c_int, theta: f32, eps: f32, s: S) Error!void {
+    if (blocks == 0) return;
+    if (dims > threads) return util.invalid("idxPoolMrope");
+    var a: Args = .{};
+    inline for (.{ ad(raw), ad(pooled), ad(scale), kind, first, @as(u64, 0), ad(rope3), rope_n, delta, dims, ratio, rotary, theta, eps }) |v| try a.add(v);
+    try l.go(l.fnx.idx_pool_mrope, dim(blocks, 1, 1), dim(threads, 1, 1), 0, s, &a);
+}
+
+/// `idxPoolAt` with interleaved [11, 11, 10] 3D M-RoPE (`rope3`, `rope_n`, `delta`).
+pub fn idxPoolAtMrope(l: *const Launcher, raw: C, pooled: P, scale: CF, kind: c_int, pos: CI, rows: c_int, rope3: CI, rope_n: c_int, delta: c_int, dims: c_int, ratio: c_int, rotary: c_int, theta: f32, eps: f32, s: S) Error!void {
+    if (rows == 0) return;
+    if (dims > threads) return util.invalid("idxPoolAtMrope");
+    var a: Args = .{};
+    inline for (.{ ad(raw), ad(pooled), ad(scale), kind, @as(c_int, 0), ad(pos), ad(rope3), rope_n, delta, dims, ratio, rotary, theta, eps }) |v| try a.add(v);
+    try l.go(l.fnx.idx_pool_mrope, dim(rows, 1, 1), dim(threads, 1, 1), 0, s, &a);
 }
 
 /// Every row's score of each of `blocks` pooled blocks it has complete, for rows past `top` complete blocks.

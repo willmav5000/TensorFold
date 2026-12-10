@@ -198,6 +198,7 @@ pub const Launcher = struct {
         router_small: [2]Function,
         rms_rows: Function,
         qk_rope: Function,
+        qk_mrope: Function,
         add_wide: Function,
         moe_localize: Function,
         moe_foreign_items: Function,
@@ -292,6 +293,7 @@ pub const Launcher = struct {
             .router_small = .{ try ops.function("tf_router_small_f16"), try ops.function("tf_router_small_bf16") },
             .rms_rows = try ops.function("tf_rms_rows"),
             .qk_rope = try ops.function("tf_qk_rope"),
+            .qk_mrope = try ops.function("tf_qk_mrope"),
             .add_wide = try ops.function("tf_add_wide"),
             .moe_localize = try ops.function("tf_moe_localize"),
             .moe_foreign_items = try ops.function("tf_moe_foreign_items"),
@@ -392,6 +394,7 @@ pub const Launcher = struct {
     pub const tf_conv_prefill = conv.tf_conv_prefill;
     pub const tf_gdn_prompt_prep = conv.tf_gdn_prompt_prep;
     pub const tf_qk_rope = rope.tf_qk_rope;
+    pub const tf_qk_mrope = rope.tf_qk_mrope;
     pub const tf_rope_decode = rope.tf_rope_decode;
     pub const tf_rope_prefill = rope.tf_rope_prefill;
     pub const routerTile = moe.routerTile;
@@ -456,6 +459,8 @@ pub const Launcher = struct {
     pub const fn_ngram_ids = flashnext.ngramIds;
     pub const fn_idx_pool = flashnext.idxPool;
     pub const fn_idx_pool_at = flashnext.idxPoolAt;
+    pub const fn_idx_pool_mrope = flashnext.idxPoolMrope;
+    pub const fn_idx_pool_at_mrope = flashnext.idxPoolAtMrope;
     pub const fn_idx_scores = flashnext.idxScores;
     pub const fn_idx_select = flashnext.idxSelect;
     pub const fn_sparse_attention = flashnext.sparseAttention;

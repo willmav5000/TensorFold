@@ -72,6 +72,7 @@ pub const Ops = struct {
     pub const headsRows = attention.headsRows;
     pub const ropePrefill = attention.ropePrefill;
     pub const qkRope = attention.qkRope;
+    pub const qkMrope = attention.qkMrope;
     pub const ropeDecode = attention.ropeDecode;
     pub const kvWrite = attention.kvWrite;
     pub const kvWriteAt = attention.kvWriteAt;

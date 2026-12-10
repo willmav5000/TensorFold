@@ -33,7 +33,8 @@ const Block = struct {
 };
 
 pub fn check(c: Config) !void {
-    if (c.hidden == 0 or c.hidden > 2048 or c.heads == 0 or c.hidden / c.heads != 64 or
+    const hd = if (c.heads != 0) c.hidden / c.heads else 0;
+    if (c.hidden == 0 or c.hidden > 2048 or c.heads == 0 or (hd != 64 and hd != 72) or
         c.hidden % c.heads != 0 or c.depth == 0 or c.depth > max_depth or c.intermediate == 0 or
         c.intermediate > 8192 or c.out_hidden == 0 or c.out_hidden > 8192 or c.patch != 16 or
         c.temporal != 2 or c.merge != merge or c.positions != grid_side * grid_side)
@@ -56,7 +57,7 @@ pub fn weightBytes(c: Config) !usize {
         aligned(h * mid * 4) + aligned(h * 4));
     n += 2 * aligned(h * 4) + aligned(merged * merged * 4) + aligned(merged * 4) +
         aligned(@as(usize, c.out_hidden) * merged * 4) + aligned(@as(usize, c.out_hidden) * 4);
-    return n + aligned(16 * 4);
+    return n + aligned((c.hidden / c.heads / 4) * 4);
 }
 
 pub const Scratch = struct {
@@ -144,9 +145,10 @@ pub const Tower = struct {
         t.arena = try hip.DeviceBuffer.alloc(r, wb + sb);
         errdefer t.arena.free();
         try weight.load(gpa, io, dir, c, t);
-        var inv: [16]f32 = undefined;
-        core.qwen_vl.grid.invFreq(&inv, 64, 10000);
-        t.inv = try t.putFloats(&inv);
+        const hd: usize = c.hidden / c.heads;
+        var inv: [72 / 4]f32 = undefined;
+        core.qwen_vl.grid.invFreq(inv[0 .. hd / 4], @intCast(hd), 10000);
+        t.inv = try t.putFloats(inv[0 .. hd / 4]);
         if (t.at != wb) return error.VisionWeightSize;
         t.scratch = try t.take(sb);
         return t;
@@ -232,11 +234,12 @@ pub const Tower = struct {
         for (t.blocks[0..c.depth]) |b| {
             try t.ops.layernorm(t.s, x, b.norm1_w, b.norm1_b, h, n, c.hidden, eps);
             try t.ops.linear(t.s, h, b.qkv_w, acc, n, 3 * c.hidden, c.hidden);
-            try t.ops.qkv(t.s, acc, b.qkv_b, p + sc.hw, t.inv, q, key, v, n, c.heads);
+            const hd: usize = c.hidden / c.heads;
+            try t.ops.qkvHd(t.s, acc, b.qkv_b, p + sc.hw, t.inv, q, key, v, n, c.heads, hd);
             var start: usize = 0;
             for (grids) |grid| {
                 const count = @as(usize, grid.h) * grid.w;
-                try t.ops.attention(t.s, q, key, v, att, n, c.heads, start, count);
+                try t.ops.attentionHd(t.s, q, key, v, att, n, c.heads, start, count, hd);
                 start += count;
             }
             try t.ops.linear(t.s, att, b.proj_w, acc, n, c.hidden, c.hidden);

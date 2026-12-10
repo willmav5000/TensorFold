@@ -30,6 +30,12 @@ pub fn qkRope(o: Ops, src: Tensor, s_row: usize, s_head: usize, weight: u64, eps
     try o.l.tf_qk_rope(p(src.ptr), @backingInt(src.kind), @intCast(s_row), int(s_head), f(weight), eps, int(rows), int(heads), int(width), int(rotary), theta, @ptrFromInt(pos), if (wide) |w| f(w) else null, if (cache) |c| p(c) else null, int(total), o.stream);
 }
 
+/// `qkRope` with interleaved [11, 11, 10] 3D M-RoPE (`rope3`, `rope_n`, `delta`); cache slot stays `pos[r]`.
+pub fn qkMrope(o: Ops, src: Tensor, s_row: usize, s_head: usize, weight: u64, eps: f32, rows: usize, heads: usize, width: usize, rotary: usize, theta: f32, pos: u64, rope3: u64, rope_n: usize, delta: i32, wide: ?u64, cache: ?u64, total: usize) Error!void {
+    if (width > 512 or src.kind == .f32) return error.BadShape;
+    try o.l.tf_qk_mrope(p(src.ptr), @backingInt(src.kind), @intCast(s_row), int(s_head), f(weight), eps, int(rows), int(heads), int(width), int(rotary), theta, @ptrFromInt(pos), @ptrFromInt(rope3), int(rope_n), delta, if (wide) |w| f(w) else null, if (cache) |c| p(c) else null, int(total), o.stream);
+}
+
 /// The decode RoPE over fp32 rows; `pos_dev` (int32, one a group of `per` rows) or the host `pos`.
 pub fn ropeDecode(o: Ops, x: u64, y: u64, rows: usize, width: usize, rotary: usize, pos: usize, theta: f32, pos_dev: ?u64, per: usize) Error!void {
     try o.l.tf_rope_decode(f(x), f(y), int(rows), int(width), int(rotary), int(pos), theta, o.stream, if (pos_dev) |a| @ptrFromInt(a) else null, int(per));

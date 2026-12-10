@@ -60,6 +60,11 @@ pub fn run(
     const dev_pos = try host.put(o, std.mem.sliceAsBytes(at_pos));
     const emb = try take(o, m.act, rows * d.hidden);
     try o.embedRows(m.embed, dev_ids, rows, emb);
+    var splice_off: usize = 0;
+    for (segs) |g| {
+        if (g.media) |mv| try mv.inject(o.stream, forward.at(emb, splice_off * d.hidden), g.pos + 1, g.tokens.len, 1);
+        splice_off += g.tokens.len;
+    }
     const en = try take(o, m.act, rows * d.hidden);
     try o.rms(emb, w.e_norm, en, rows, d.hidden, d.eps);
     const e = try o.project(en, w.fc_e, rows, false);

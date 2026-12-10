@@ -1,6 +1,7 @@
 //! Flash Next for the native server on HIP: the checkpoint and its rank's bytes admitted before anything loads.
 const std = @import("std");
 const hip = @import("hip");
+const api = @import("engine_api");
 const lanes = @import("lanes");
 const serve = @import("hip_serve");
 const config = @import("../config.zig");
@@ -14,6 +15,7 @@ const facts_mod = @import("facts.zig");
 const lanes_mod = @import("lanes.zig");
 const lanes_taps = @import("lanes_taps.zig");
 const worker = @import("worker.zig");
+const vision = @import("vision.zig");
 const tfq6_pack = @import("tfq6_pack.zig");
 
 const Draft = serve.draft.Draft;
@@ -148,10 +150,20 @@ fn check(
     var c = config.Config.readHip(gpa, io, dir) catch |err| return refuse(a, problem, "{s} is not a Flash Next checkpoint the HIP engine reads ({s})", .{ dir, @errorName(err) });
     defer c.deinit();
     const text = readIndex(a, io, dir) catch |err| return refuse(a, problem, "cannot read {s}/model.safetensors.index.json ({s})", .{ dir, @errorName(err) });
+    var vision_bytes: u64 = 0;
+    if (o.vision) |vl| {
+        const vc = (vision.readConfig(gpa, io, dir, false) catch |err| return refuse(a, problem, "{s}", .{vision.Vision.explain(err) orelse @errorName(err)})) orelse
+            return refuse(a, problem, "{s}", .{api.visionWords("this Flash Next checkpoint", error.VisionWithoutTower).?});
+        if (!vision.hasWeightsInIndex(a, text))
+            return refuse(a, problem, "{s}", .{api.visionWords("this Flash Next checkpoint", error.VisionWithoutTower).?});
+        vision.checkCompatibility(vc, c.hidden, c.vocab) catch |err| return refuse(a, problem, "{s}", .{vision.Vision.explain(err) orelse @errorName(err)});
+        vision.checkLimits(vl) catch |err| return refuse(a, problem, "{s}", .{vision.Vision.explain(err) orelse @errorName(err)});
+        if (o.rank == 0) vision_bytes = vision.towerBytes(vc, vl) catch |err| return refuse(a, problem, "{s}", .{vision.Vision.explain(err) orelse @errorName(err)});
+    }
     const has_tfq6 = tfq6_pack.marked(io, dir) catch |err| return refuse(a, problem, "cannot inspect {s} for TFQ6 sidecars ({s})", .{ dir, @errorName(err) });
     const tfq6_bytes: u64 = if (has_tfq6) tfq6_pack.shardBytes(a, io, dir, &c) catch |err| return refuse(a, problem, "invalid Flash Next TFQ6 sidecar in {s} ({s})", .{ dir, @errorName(err) }) else 0;
     const card = cardCaps(gpa, io, dev) catch |err| return refuse(a, problem, "the native HIP engine cannot read the GPU's memory ({s})", .{@errorName(err)});
-    const bytes = card.room;
+    const bytes = card.room -| vision_bytes;
     const v = admitWithTfq6(a, gpa, &c, text, o.world, o.rank, o.window, bytes, tfq6_bytes, card.bf16, problem) catch |err| return err;
     if (!v.fits) return refuse(
         a,
@@ -213,9 +225,23 @@ fn prepare(
     steps: *hip.Startup,
     problem: *[]const u8,
 ) (Refused || std.mem.Allocator.Error)!Prepared {
-    // every rank sizes its caches for rank 0's window: the windows rank 0 sends fit them
+    // every rank sizes its caches for rank 0's window and vision mode: followers take rank 0's limits
     var mine = o;
-    mine.window = @intCast((try steps.together(a, .{ o.window, 0 }, .first, problem))[0]);
+    const synced = try steps.together(a, .{ o.window, @intFromBool(o.vision != null) }, .first, problem);
+    mine.window = @intCast(synced[0]);
+    if (synced[1] != 0) {
+        const vl = o.vision orelse api.VisionOpen{};
+        const v1 = try steps.together(a, .{ vl.image_tokens, vl.max_images }, .first, problem);
+        const v2 = try steps.together(a, .{ vl.video_tokens, (@as(u64, vl.max_videos) << 32) | vl.max_frames }, .first, problem);
+        mine.vision = .{
+            .image_tokens = @intCast(v1[0]),
+            .max_images = @intCast(v1[1]),
+            .video_tokens = @intCast(v2[0]),
+            .max_videos = @intCast(v2[1] >> 32),
+            .max_frames = @intCast(v2[1] & 0xffff_ffff),
+            .image_share = vl.image_share,
+        };
+    } else mine.vision = null;
     check(a, gpa, io, dev, dir, mine, problem) catch |err| {
         steps.refuse(problem.*);
         return err;
@@ -231,6 +257,14 @@ fn prepare(
         ),
     };
     errdefer e.deinit();
+    if (mine.vision) |vl| {
+        e.vision = vision.Vision.open(gpa, io, &e.driver, e.stream, &e.lib, dir, e.cfg.hidden, e.cfg.vocab, vl, mine.rank) catch |err| return steps.refuseAll(
+            a,
+            problem,
+            "the native HIP engine cannot load Flash Next's vision tower ({s})",
+            .{vision.Vision.explain(err) orelse @errorName(err)},
+        );
+    }
     const d: ?*Draft = if (o.drafter) |dir_d| openDraft(gpa, io, e, dir_d, o.streams) catch |err| return steps.refuseAll(
         a,
         problem,
@@ -328,7 +362,7 @@ fn lanesOf(gpa: std.mem.Allocator, dev: hip.Device, o: anytype, p: Prepared, str
             o.rank,
             o.world,
             gibs(hip.usage(false).device),
-            if (p.draft != null) " with its DFlash2 drafter" else "",
+            if (p.draft != null) " with its DFlash2 drafter" else if (p.e.vision != null) " with vision" else "",
             streams,
             if (streams == 1) "" else "s",
             capacity(p.window),
@@ -397,7 +431,7 @@ pub fn open(
         .deinit = Owned.release,
         .streams = streams,
         .startup = own.startup,
-        .offer = .{ .cache = own.fx.promptCache() },
+        .offer = .{ .cache = own.fx.promptCache(), .vision = serve.vision.offer(own.e.vision) },
         .drafter = if (own.draft) |d| d.drafter() else null,
     };
 }

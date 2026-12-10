@@ -6,6 +6,7 @@ const cache = @import("cache.zig");
 const tables = @import("tables.zig");
 const mixers = @import("mixers.zig");
 const ngram = @import("ngram.zig");
+const vision = @import("vision.zig");
 
 const Ops = hip.ops.Ops;
 const Tensor = hip.ops.Tensor;
@@ -67,8 +68,8 @@ pub fn at(t: Tensor, n: usize) Tensor {
 /// One call's rows: their tokens, the position of the first, and whether they are a window (else a prompt's).
 pub const Call = struct { tokens: []const u32, pos: usize, window: bool, marks: []const Mark = &.{} };
 
-/// One stream's rows in a forward: its caches, its tokens and the position of its first row.
-pub const Seg = struct { c: *cache.Caches, tokens: []const u32, pos: usize, marks: []const Mark = &.{} };
+/// One stream's rows in a forward: its caches, its tokens, position of its first row, and optional multimodal view.
+pub const Seg = struct { c: *cache.Caches, tokens: []const u32, pos: usize, marks: []const Mark = &.{}, media: ?vision.MediaView = null };
 
 /// A kept row inside a prompt chunk (a multiple of 64): its linear and n-gram state to `side`, as a chunk ending there.
 pub const Mark = struct { row: usize, side: u64 };
@@ -498,6 +499,11 @@ pub fn run(ops: Ops, m: *const model.Model, host: *Host, segs: []const Seg, wind
     const h = try take(o, m.act, rows * d.wide());
     const x = try take(o, m.act, rows * d.wide());
     try o.embedRows(m.embed, dev_ids, rows * d.streams, h);
+    var splice_off: usize = 0;
+    for (segs) |g| {
+        if (g.media) |mv| try mv.inject(o.stream, at(h, splice_off * d.wide()), g.pos, g.tokens.len, d.streams);
+        splice_off += g.tokens.len;
+    }
     var cins: [max_segs]u64 = undefined;
     if (segs.len > max_segs) return error.TooManyStreams;
     for (segs, cins[0..segs.len]) |g, *cin| cin.* = if (window)

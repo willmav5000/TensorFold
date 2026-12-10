@@ -11,11 +11,14 @@ pub const Kernels = struct {
     embed_fn: hip.Function,
     layernorm_fn: hip.Function,
     qkv_fn: hip.Function,
+    qkv72_fn: hip.Function,
     attention_fn: hip.Function,
+    attention72_fn: hip.Function,
     gelu_fn: hip.Function,
     residual_fn: hip.Function,
     cast_fn: hip.Function,
     text_rope_fn: hip.Function,
+    splice_fn: hip.Function,
 
     pub fn load(r: *const hip.Runtime, image: []const u8) !Kernels {
         var mod = try hip.Module.load(r, image);
@@ -26,11 +29,14 @@ pub const Kernels = struct {
             .embed_fn = try mod.function("tf_qvh_embed"),
             .layernorm_fn = try mod.function("tf_qvh_layernorm"),
             .qkv_fn = try mod.function("tf_qvh_qkv_rope"),
+            .qkv72_fn = try mod.function("tf_qvh_qkv_rope72"),
             .attention_fn = try mod.function("tf_qvh_attention64"),
+            .attention72_fn = try mod.function("tf_qvh_attention72"),
             .gelu_fn = try mod.function("tf_qvh_bias_gelu"),
             .residual_fn = try mod.function("tf_qvh_bias_residual"),
             .cast_fn = try mod.function("tf_qvh_bias_cast"),
             .text_rope_fn = try mod.function("tf_qvh_text_rope"),
+            .splice_fn = try mod.function("tf_qvh_splice"),
         };
     }
 
@@ -58,16 +64,39 @@ pub const Kernels = struct {
 
     /// Split biased projection rows and apply FP32 vision RoPE; outputs are [heads, rows, 64].
     pub fn qkv(k: *const Kernels, s: hip.Stream, acc: u64, bias: u64, hw: u64, inv: u64, q: u64, key: u64, v: u64, rows: usize, heads: usize) Error!void {
-        if (heads == 0 or heads > 32) return error.VisionShape;
-        try shape(rows, heads * 64);
-        try go(k.qkv_fn, s, rows, heads, 64, .{ acc, bias, hw, inv, q, key, v, int(rows), int(heads) });
+        return k.qkvHd(s, acc, bias, hw, inv, q, key, v, rows, heads, 64);
+    }
+
+    /// Split biased projection rows and apply FP32 vision RoPE for head width 64 or 72.
+    pub fn qkvHd(k: *const Kernels, s: hip.Stream, acc: u64, bias: u64, hw: u64, inv: u64, q: u64, key: u64, v: u64, rows: usize, heads: usize, head_dim: usize) Error!void {
+        if (heads == 0 or heads > 32 or (head_dim != 64 and head_dim != 72)) return error.VisionShape;
+        try shape(rows, heads * head_dim);
+        const f = if (head_dim == 72) k.qkv72_fn else k.qkv_fn;
+        const threads: u32 = if (head_dim == 72) 128 else 64;
+        try go(f, s, rows, heads, threads, .{ acc, bias, hw, inv, q, key, v, int(rows), int(heads) });
     }
 
     /// One image's independent full attention; score and probability BF16 boundaries match the eager reference.
     pub fn attention(k: *const Kernels, s: hip.Stream, q: u64, key: u64, v: u64, out: u64, rows: usize, heads: usize, start: usize, count: usize) Error!void {
-        if (heads == 0 or heads > 32 or count == 0 or start > rows or count > rows - start) return error.VisionShape;
-        try shape(rows, heads * 64);
-        try go(k.attention_fn, s, (count + 63) / 64, heads, 64, .{ q, key, v, out, int(rows), int(heads), int(start), int(count), @as(f32, 0.125) });
+        return k.attentionHd(s, q, key, v, out, rows, heads, start, count, 64);
+    }
+
+    /// One image's independent full attention for head width 64 or 72.
+    pub fn attentionHd(k: *const Kernels, s: hip.Stream, q: u64, key: u64, v: u64, out: u64, rows: usize, heads: usize, start: usize, count: usize, head_dim: usize) Error!void {
+        if (heads == 0 or heads > 32 or count == 0 or start > rows or count > rows - start or (head_dim != 64 and head_dim != 72)) return error.VisionShape;
+        try shape(rows, heads * head_dim);
+        const f = if (head_dim == 72) k.attention72_fn else k.attention_fn;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        try go(f, s, (count + 63) / 64, heads, 64, .{ q, key, v, out, int(rows), int(heads), int(start), int(count), scale });
+    }
+
+    /// Splice BF16 vision rows into `[rows, width * copies]` residual streams where `src[at + r] >= 0`.
+    pub fn splice(k: *const Kernels, s: hip.Stream, features: u64, src: u64, out: hip.ops.Tensor, at: usize, n: usize, rows: usize, width: usize, copies: usize) Error!void {
+        if (at >= n or rows == 0) return;
+        if (features == 0 or src == 0 or out.ptr == 0 or width == 0 or copies == 0 or width * copies > 65536) return error.VisionShape;
+        try go(k.splice_fn, s, rows, (width * copies + 255) / 256, 256, .{
+            features, src, out.ptr, @as(c_int, @backingInt(out.kind)), int(at), int(n), int(width), int(copies),
+        });
     }
 
     pub fn gelu(k: *const Kernels, s: hip.Stream, acc: u64, bias: u64, out: u64, rows: usize, width: usize, tanh_form: bool) Error!void {

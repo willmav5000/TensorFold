@@ -92,12 +92,15 @@ pub fn text(a: f64, partner: f64, r: Rotation, negative: bool, p: Points) Iv {
 }
 
 pub fn tables(a: std.mem.Allocator, t: anytype) ![]Rotation {
-    const table = try a.alloc(Rotation, t.shape.rows * 32);
+    const is_qkv = t.kind == .qkv or t.kind == .qkv72;
+    const half: usize = if (is_qkv) t.shape.k / 2 else 32;
+    const quarter = half / 2;
+    const table = try a.alloc(Rotation, t.shape.rows * half);
     for (table, 0..) |*r, i| {
-        const row = i / 32;
-        const j = i % 32;
-        if (t.kind == .qkv) {
-            const angle: f32 = @as(f32, @floatFromInt(t.pos[row * 2 + j / 16])) * @as(f32, @floatCast(t.weights[j % 16]));
+        const row = i / half;
+        const j = i % half;
+        if (is_qkv) {
+            const angle: f32 = @as(f32, @floatFromInt(t.pos[row * 2 + j / quarter])) * @as(f32, @floatCast(t.weights[j % quarter]));
             r.* = rotation(point(angle), angle);
         } else {
             const axis: usize = if (j % 3 == 1 and j < 33) 1 else if (j % 3 == 2 and j < 30) 2 else 0;
@@ -110,20 +113,22 @@ pub fn tables(a: std.mem.Allocator, t: anytype) ![]Rotation {
 /// Endpoints retain signed cancellation and every required BF16 point; `allow` is derived from those same endpoints.
 pub fn outputs(t: anytype, low: ?[]f64, high: ?[]f64, want: ?[]const f64, allow: ?[]f64) void {
     const s = t.shape;
+    const is_qkv = t.kind == .qkv or t.kind == .qkv72;
+    const dim: usize = if (is_qkv) s.k else 256;
+    const half: usize = if (is_qkv) s.k / 2 else 32;
     for (0..t.count()) |i| {
-        const dim: usize = if (t.kind == .qkv) 64 else 256;
-        const which = if (t.kind == .qkv) i / (s.n * s.rows * 64) else 0;
+        const which = if (is_qkv) i / (s.n * s.rows * dim) else 0;
         const d = i % dim;
         const row = (i / dim) % s.rows;
         const h = (i / (dim * s.rows)) % s.n;
         var range: Iv = undefined;
-        if (t.kind == .qkv) {
-            const base = row * 3 * s.n * 64 + which * s.n * 64 + h * 64;
-            const biasbase = which * s.n * 64 + h * 64;
+        if (is_qkv) {
+            const base = row * 3 * s.n * dim + which * s.n * dim + h * dim;
+            const biasbase = which * s.n * dim + h * dim;
             const a = biased(t.x[base + d], t.bias[biasbase + d]);
             if (which == 2) range = point(a) else {
-                const partner = (d + 32) % 64;
-                range = vision(a, biased(t.x[base + partner], t.bias[biasbase + partner]), t.rotations[row * 32 + d % 32], d < 32);
+                const partner = (d + half) % dim;
+                range = vision(a, biased(t.x[base + partner], t.bias[biasbase + partner]), t.rotations[row * half + d % half], d < half);
             }
         } else {
             const base = (row * s.n + h) * 256;

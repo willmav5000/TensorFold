@@ -65,34 +65,39 @@ template<bool Rounded> __device__ __forceinline__ float qvh_bias(float x, float 
     return Rounded ? qvh_rnd(x + b) : x + b;
 }
 
-template<bool Rounded> __device__ __forceinline__ void qvh_qkv_rope(
+template<bool Rounded, int HD> __device__ __forceinline__ void qvh_qkv_rope(
     const float* acc, const float* bias, const int* hw, const float* inv,
     uint16_t* q, uint16_t* k, uint16_t* v, int rows, int heads) {
     const int row = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
-    const int width = heads * 64, half = 32, quarter = 16;
+    if constexpr (HD != 64) {
+        if (d >= HD) return;
+    }
+    constexpr int half = HD / 2, quarter = HD / 4;
+    const int width = heads * HD;
     const int partner = d < half ? d + half : d - half;
     const int j = d % half;
     const float angle = (float)hw[row * 2 + (j >= quarter)] * inv[j % quarter];
     const float cs = cosf(angle), sn = sinf(angle), sign = d < half ? -1.0f : 1.0f;
     const long long src = (long long)row * 3 * width;
-    const int c = head * 64 + d, p = head * 64 + partner;
-    const long long dst = ((long long)head * rows + row) * 64 + d;
+    const int c = head * HD + d, p = head * HD + partner;
+    const long long dst = ((long long)head * rows + row) * HD + d;
     q[dst] = float_to_bf16(qvh_bias<Rounded>(acc[src + c], bias[c]) * cs + sign * qvh_bias<Rounded>(acc[src + p], bias[p]) * sn);
     k[dst] = float_to_bf16(qvh_bias<Rounded>(acc[src + width + c], bias[width + c]) * cs +
                          sign * qvh_bias<Rounded>(acc[src + width + p], bias[width + p]) * sn);
     v[dst] = float_to_bf16(acc[src + 2 * width + c] + bias[2 * width + c]);
 }
 
-#define QVH_QKV(Name, Rounded) \
-extern "C" __global__ __launch_bounds__(64) void Name(const float* acc, const float* bias, const int* hw, const float* inv, \
-    uint16_t* q, uint16_t* k, uint16_t* v, int rows, int heads) { qvh_qkv_rope<Rounded>(acc,bias,hw,inv,q,k,v,rows,heads); }
-QVH_QKV(tf_qvh_qkv_rope, true)
-QVH_QKV(tf_ctl_qvh_qkv_unrounded, false)
+#define QVH_QKV(Name, Rounded, HD, Bound) \
+extern "C" __global__ __launch_bounds__(Bound) void Name(const float* acc, const float* bias, const int* hw, const float* inv, \
+    uint16_t* q, uint16_t* k, uint16_t* v, int rows, int heads) { qvh_qkv_rope<Rounded, HD>(acc,bias,hw,inv,q,k,v,rows,heads); }
+QVH_QKV(tf_qvh_qkv_rope, true, 64, 64)
+QVH_QKV(tf_qvh_qkv_rope72, true, 72, 128)
+QVH_QKV(tf_ctl_qvh_qkv_unrounded, false, 64, 64)
 #undef QVH_QKV
 
-__device__ __forceinline__ float qvh_score(const float* qr, const float* key, float scale) {
+template<int HD> __device__ __forceinline__ float qvh_score(const float* qr, const float* key, float scale) {
     float sum = 0;
-    for (int d = 0; d < 64; ++d) sum += qr[d] * key[d];
+    for (int d = 0; d < HD; ++d) sum += qr[d] * key[d];
     return qvh_rnd(qvh_rnd(sum) * scale);
 }
 
@@ -119,7 +124,7 @@ extern "C" __global__ __launch_bounds__(64) void tf_qvh_attention64(
             __syncthreads();
             if (!live) continue;
             for (int r = 0; r < n; ++r) {
-                const float score = qvh_score(query, keys[r], scale);
+                const float score = qvh_score<64>(query, keys[r], scale);
                 bad |= !isfinite(score);
                 if (pass == 0) {
                     const float next = fmaxf(maximum, score);
@@ -134,6 +139,64 @@ extern "C" __global__ __launch_bounds__(64) void tf_qvh_attention64(
     }
     if (live) for (int d = 0; d < 64; ++d)
         out[((long long)(start + qi) * heads + head) * 64 + d] = float_to_bf16(bad ? NAN : acc[d]);
+}
+
+extern "C" __global__ __launch_bounds__(64) void tf_qvh_attention72(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+    int rows, int heads, int start, int count, float scale) {
+    constexpr int HD = 72, Tile = 32;
+    __shared__ float queries[64][HD];
+    __shared__ float keys[Tile][HD];
+    __shared__ float values[Tile][HD];
+    const int head = blockIdx.y, tid = threadIdx.x, qi = blockIdx.x * 64 + tid;
+    const bool live = qi < count;
+    const long long base = (long long)head * rows + start;
+    float acc[HD];
+    if (live) for (int d = 0; d < HD; ++d) { queries[tid][d] = bf16_to_float(q[(base + qi) * HD + d]); acc[d] = 0; }
+    float maximum = -INFINITY, total = 0;
+    bool bad = false;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int at = 0; at < count; at += Tile) {
+            const int n = min(Tile, count - at);
+            __syncthreads();
+            for (int i = tid; i < n * HD; i += 64) {
+                const int r = i / HD, d = i % HD;
+                keys[r][d] = bf16_to_float(k[(base + at + r) * HD + d]);
+                if (pass == 1) values[r][d] = bf16_to_float(v[(base + at + r) * HD + d]);
+            }
+            __syncthreads();
+            if (!live) continue;
+            for (int r = 0; r < n; ++r) {
+                const float score = qvh_score<HD>(queries[tid], keys[r], scale);
+                bad |= !isfinite(score);
+                if (pass == 0) {
+                    const float next = fmaxf(maximum, score);
+                    total = total * expf(maximum - next) + expf(score - next);
+                    maximum = next;
+                } else {
+                    const float p = qvh_rnd(expf(score - maximum) / total);
+                    for (int d = 0; d < HD; ++d) acc[d] += p * values[r][d];
+                }
+            }
+        }
+    }
+    if (live) for (int d = 0; d < HD; ++d)
+        out[((long long)(start + qi) * heads + head) * HD + d] = float_to_bf16(bad ? NAN : acc[d]);
+}
+
+extern "C" __global__ __launch_bounds__(256) void tf_qvh_splice(
+    const uint16_t* features, const int* src, void* out, int out_kind, int at, int n, int width, int copies) {
+    const int r = blockIdx.x;
+    const int col = blockIdx.y * 256 + threadIdx.x;
+    if (at + r >= n || col >= width * copies) return;
+    const int s = src[at + r];
+    if (s < 0) return;
+    const uint16_t bits = features[(long long)s * width + col % width];
+    const long long dst = (long long)r * width * copies + col;
+    if (out_kind == 2)
+        static_cast<uint16_t*>(out)[dst] = bits;
+    else
+        store(out, out_kind, dst, bf16_to_float(bits));
 }
 
 extern "C" __global__ __launch_bounds__(256) void tf_qvh_bias_gelu(

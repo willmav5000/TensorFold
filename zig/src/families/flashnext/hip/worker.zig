@@ -5,9 +5,10 @@ const Engine = @import("engine.zig").Engine;
 const cache = @import("cache.zig");
 const forward = @import("forward.zig");
 const snapshot = @import("snapshot.zig");
+const vision = @import("vision.zig");
 
 /// A message's first word; rank 0 decides everything, a rank only applies it.
-pub const Op = enum(u32) { stop, begin, fill, verify, keep, release, snap, restore, drop };
+pub const Op = enum(u32) { stop, begin, fill, verify, keep, release, snap, restore, drop, media };
 
 /// A message's step once it holds every fixed word that step reads: no word from the link is an index or tag before.
 pub fn step(w: []const u32) error{ EmptyMessage, ShortMessage, UnknownStep }!Op {
@@ -17,7 +18,7 @@ pub fn step(w: []const u32) error{ EmptyMessage, ShortMessage, UnknownStep }!Op 
         .stop => 1,
         .release, .drop => 2,
         .begin, .verify, .restore => 3,
-        .fill, .keep, .snap => 4,
+        .fill, .keep, .snap, .media => 4,
     };
     if (w.len < need) return error.ShortMessage;
     return op;
@@ -31,14 +32,28 @@ pub fn slotFits(slot: u32, slots: usize) bool {
 const Lane = struct {
     caches: cache.Caches,
     pending: [cache.max_window]u32 = undefined,
+    media: ?vision.Media = null,
+
+    fn mediaView(l: *const Lane) ?vision.MediaView {
+        return if (l.media) |*m| m.view() else null;
+    }
+
+    fn deinitMedia(l: *Lane) void {
+        if (l.media) |*m| {
+            m.deinit();
+            l.media = null;
+        }
+    }
 };
 
 /// Rank 0's messages until it says stop: a stream begun, a prompt chunk, a window, a keep, a release.
 pub fn follow(gpa: std.mem.Allocator, e: *Engine, link: hip.collective.Link) !void {
     var lanes: std.AutoHashMapUnmanaged(u32, *Lane) = .empty;
     defer {
+        e.stream.synchronize() catch {};
         var it = lanes.valueIterator();
         while (it.next()) |l| {
+            l.*.deinitMedia();
             e.unlease(l.*.caches);
             gpa.destroy(l.*);
         }
@@ -66,6 +81,7 @@ pub fn follow(gpa: std.mem.Allocator, e: *Engine, link: hip.collective.Link) !vo
                 const lane = try gpa.create(Lane);
                 errdefer gpa.destroy(lane);
                 if (lanes.fetchRemove(w[1])) |kv| {
+                    kv.value.deinitMedia();
                     e.unlease(kv.value.caches);
                     gpa.destroy(kv.value);
                 }
@@ -73,12 +89,24 @@ pub fn follow(gpa: std.mem.Allocator, e: *Engine, link: hip.collective.Link) !vo
                 errdefer e.unlease(lane.caches);
                 try lanes.put(gpa, w[1], lane);
             },
+            .media => {
+                const lane = lanes.get(w[1]) orelse return error.UnknownStream;
+                const v = e.vision orelse return error.VisionNotLoaded;
+                const runs = try vision.decodeRuns(gpa, w[4..], w[3], v.limits);
+                defer gpa.free(runs);
+                lane.deinitMedia();
+                var m = try v.receive(w[2], runs);
+                errdefer m.deinit();
+                try e.comm.?.broadcast(0, m.features.base(), m.plan.rows * m.width, .bf16, 0, e.stream.handle);
+                try e.stream.synchronize();
+                lane.media = m;
+            },
             .fill => {
                 const lane = lanes.get(w[1]) orelse return error.UnknownStream;
                 const n = w[3];
                 // a zero-row chunk is legal (a cache mark at the resume point); only the last chunk needs a row
                 if (n > w.len - 4 or (n == 0 and w[2] != 0)) return error.ShortMessage;
-                const out = try e.prompt(&lane.caches, w[4..][0..n]);
+                const out = try e.promptWith(&lane.caches, w[4..][0..n], &.{}, lane.mediaView());
                 if (w[2] != 0) _ = try e.logits(e.ops(&e.arena), forward.at(out.mixed, (n - 1) * d.hidden), 1);
                 try e.stream.synchronize();
             },
@@ -94,7 +122,7 @@ pub fn follow(gpa: std.mem.Allocator, e: *Engine, link: hip.collective.Link) !vo
                     const n = w[at + 1];
                     if (n > lane.pending.len or n > w.len - at - 2) return error.ShortMessage;
                     @memcpy(lane.pending[0..n], w[at + 2 ..][0..n]);
-                    g.* = .{ .c = &lane.caches, .tokens = lane.pending[0..n], .pos = lane.caches.len };
+                    g.* = .{ .c = &lane.caches, .tokens = lane.pending[0..n], .pos = lane.caches.len, .media = lane.mediaView() };
                     at += 2 + n;
                 }
                 // every rank meets the same shapes in the same order: its own choice is rank 0's
@@ -131,6 +159,7 @@ pub fn follow(gpa: std.mem.Allocator, e: *Engine, link: hip.collective.Link) !vo
             .drop => if (saved.fetchRemove(w[1])) |kv| snapshot.drop(gpa, kv.value),
             .release => if (lanes.fetchRemove(w[1])) |kv| {
                 try e.stream.synchronize();
+                kv.value.deinitMedia();
                 e.unlease(kv.value.caches);
                 gpa.destroy(kv.value);
             },
@@ -141,11 +170,11 @@ pub fn follow(gpa: std.mem.Allocator, e: *Engine, link: hip.collective.Link) !vo
 test "security: a step from the link is refused unless its message holds the words it reads" {
     const t = std.testing;
     try t.expectError(error.EmptyMessage, step(&.{}));
-    try t.expectError(error.UnknownStep, step(&.{9}));
+    try t.expectError(error.UnknownStep, step(&.{10}));
     try t.expectError(error.UnknownStep, step(&.{0xffff_ffff}));
     try t.expectEqual(Op.stop, try step(&.{0}));
     const needs = [_]struct { Op, usize }{
-        .{ .release, 2 }, .{ .drop, 2 }, .{ .begin, 3 }, .{ .verify, 3 }, .{ .restore, 3 }, .{ .fill, 4 }, .{ .keep, 4 }, .{ .snap, 4 },
+        .{ .release, 2 }, .{ .drop, 2 }, .{ .begin, 3 }, .{ .verify, 3 }, .{ .restore, 3 }, .{ .fill, 4 }, .{ .keep, 4 }, .{ .snap, 4 }, .{ .media, 4 },
     };
     var words = [_]u32{ 0, 1, 2, 3 };
     for (needs) |need| {

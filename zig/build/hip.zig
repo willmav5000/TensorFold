@@ -366,6 +366,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
             .{ .name = "core", .module = core },
             .{ .name = "engine_api", .module = api },
             .{ .name = "hip_serve", .module = serve },
+            .{ .name = "qwen_hip_vision", .module = qwen_vision },
         },
     });
     const nemotron = b.createModule(.{

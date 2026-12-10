@@ -5,6 +5,7 @@ const model = @import("model.zig");
 const cache = @import("cache.zig");
 const forward = @import("forward.zig");
 const gdn = @import("gdn_replay.zig");
+const vision = @import("vision.zig");
 
 const Ops = hip.ops.Ops;
 const Tensor = hip.ops.Tensor;
@@ -294,6 +295,35 @@ const parts = 16;
 /// The rows' ends and complete blocks on the device, and the blocks a window's scores walk (see forward.Staged).
 pub const Rows = struct { ends: u64, complete: u64, bound: usize };
 
+/// Applies fused RMS norm + 1D RoPE or 3D M-RoPE when `media` is set.
+fn qkApply(o: Ops, src: Tensor, s_row: usize, s_head: usize, weight: u64, eps: f32, rows: usize, heads: usize, width: usize, rotary: usize, theta: f32, pos: u64, media: ?vision.MediaView, wide: ?u64, dst: ?u64, total: usize) !void {
+    if (media) |mv| {
+        try o.qkMrope(src, s_row, s_head, weight, eps, rows, heads, width, rotary, theta, pos, mv.rope, mv.n, mv.delta, wide, dst, total);
+    } else {
+        try o.qkRope(src, s_row, s_head, weight, eps, rows, heads, width, rotary, theta, pos, wide, dst, total);
+    }
+}
+
+/// Pools completed indexer blocks using 1D RoPE or 3D M-RoPE when `media` is set.
+fn poolApply(o: Ops, kv: cache.SparseView, ik_norm: u64, kind: c_int, act_size: usize, d: model.Dims, pos: usize, n: usize, pooled: usize, at_pos: u64, graphed: bool, media: ?vision.MediaView) !void {
+    const di = d.index_dim;
+    if (graphed) {
+        if (media) |mv| {
+            try o.l.fn_idx_pool_at_mrope(@ptrFromInt(kv.raw), @ptrFromInt(kv.pooled), @ptrFromInt(ik_norm), kind, @ptrFromInt(at_pos), @intCast(n), @ptrFromInt(mv.rope), @intCast(mv.n), mv.delta, @intCast(di), @intCast(d.index_ratio), @intCast(d.rotary), d.theta, d.eps, o.stream);
+        } else {
+            try o.l.fn_idx_pool_at(@ptrFromInt(kv.raw), @ptrFromInt(kv.pooled), @ptrFromInt(ik_norm), kind, @ptrFromInt(at_pos), @intCast(n), @intCast(di), @intCast(d.index_ratio), @intCast(d.rotary), d.theta, d.eps, o.stream);
+        }
+        return;
+    }
+    const blocks = (pos + n) / d.index_ratio;
+    if (blocks <= pooled) return;
+    if (media) |mv| {
+        try o.l.fn_idx_pool_mrope(@ptrFromInt(kv.raw), @ptrFromInt(kv.pooled + pooled * di * act_size), @ptrFromInt(ik_norm), kind, @intCast(pooled), @intCast(blocks - pooled), @ptrFromInt(mv.rope), @intCast(mv.n), mv.delta, @intCast(di), @intCast(d.index_ratio), @intCast(d.rotary), d.theta, d.eps, o.stream);
+    } else {
+        try o.l.fn_idx_pool(@ptrFromInt(kv.raw), @ptrFromInt(kv.pooled + pooled * di * act_size), @ptrFromInt(ik_norm), kind, @intCast(pooled), @intCast(blocks - pooled), @intCast(di), @intCast(d.index_ratio), @intCast(d.rotary), d.theta, d.eps, o.stream);
+    }
+}
+
 /// `sparse`'s cache writes alone (the MTP head's prompt rows): keys, values, index keys, pooled blocks; no attention.
 pub fn sparseKeys(
     o: Ops,
@@ -311,7 +341,6 @@ pub fn sparseKeys(
     const di = d.index_dim;
     const width = (d.index_heads + 1) * di;
     const kind = @backingInt(m.act);
-    // a prompt's products are separate launches (projectGroup is decode only), so k, v and index keys are the same
     std.debug.assert(o.prefill);
     const keys = try o.project(x, s.k, rows, false);
     const values = try o.project(x, s.v, rows, false);
@@ -322,25 +351,10 @@ pub fn sparseKeys(
         const kv = g.c.sparse(layer);
         const cap = g.c.layout.cap;
         const pos = g.pos;
-        try o.qkRope(forward.at(keys, off * d.kv_heads * hd), d.kv_heads * hd, hd, s.k_norm, d.eps, n, d.kv_heads, hd, d.rotary, d.theta, dev_pos + off * 4, null, kv.k, cap);
+        try qkApply(o, forward.at(keys, off * d.kv_heads * hd), d.kv_heads * hd, hd, s.k_norm, d.eps, n, d.kv_heads, hd, d.rotary, d.theta, dev_pos + off * 4, g.media, null, kv.k, cap);
         try o.kvWrite(forward.at(values, off * d.kv_heads * hd), kv.v, n, d.kv_heads, hd, cap, pos);
         try o.copyCols(forward.at(idx, off * width), width, d.index_heads * di, kv.raw + pos * di * m.act.size(), n, di);
-        const blocks = (pos + n) / d.index_ratio;
-        const pooled = g.c.pooled;
-        if (blocks > pooled) try o.l.fn_idx_pool(
-            @ptrFromInt(kv.raw),
-            @ptrFromInt(kv.pooled + pooled * di * m.act.size()),
-            @ptrFromInt(s.ik_norm),
-            kind,
-            @intCast(pooled),
-            @intCast(blocks - pooled),
-            @intCast(di),
-            @intCast(d.index_ratio),
-            @intCast(d.rotary),
-            d.theta,
-            d.eps,
-            o.stream,
-        );
+        try poolApply(o, kv, s.ik_norm, kind, m.act.size(), d, pos, n, g.c.pooled, dev_pos + off * 4, false, g.media);
         off += n;
     }
 }
@@ -369,24 +383,22 @@ pub fn sparse(
     }
     const qg, const keys, const values, const idx = outs;
     const q32 = try o.arena.of(f32, rows * d.heads * hd);
-    try o.qkRope(
-        qg,
-        d.heads * 2 * hd,
-        2 * hd,
-        s.q_norm,
-        d.eps,
-        rows,
-        d.heads,
-        hd,
-        d.rotary,
-        d.theta,
-        dev_pos,
-        q32,
-        null,
-        0,
-    );
     const iq = try o.arena.of(f32, rows * d.index_heads * di);
-    try o.qkRope(idx, width, di, s.iq_norm, d.eps, rows, d.index_heads, di, d.rotary, d.theta, dev_pos, iq, null, 0);
+    var any_media = false;
+    for (segs) |g| any_media = any_media or g.media != null;
+    if (!any_media) {
+        try o.qkRope(qg, d.heads * 2 * hd, 2 * hd, s.q_norm, d.eps, rows, d.heads, hd, d.rotary, d.theta, dev_pos, q32, null, 0);
+        try o.qkRope(idx, width, di, s.iq_norm, d.eps, rows, d.index_heads, di, d.rotary, d.theta, dev_pos, iq, null, 0);
+    } else {
+        var q_off: usize = 0;
+        for (segs) |g| {
+            const n = g.tokens.len;
+            const at_pos = dev_pos + q_off * 4;
+            try qkApply(o, forward.at(qg, q_off * d.heads * 2 * hd), d.heads * 2 * hd, 2 * hd, s.q_norm, d.eps, n, d.heads, hd, d.rotary, d.theta, at_pos, g.media, q32 + q_off * d.heads * hd * 4, null, 0);
+            try qkApply(o, forward.at(idx, q_off * width), width, di, s.iq_norm, d.eps, n, d.index_heads, di, d.rotary, d.theta, at_pos, g.media, iq + q_off * d.index_heads * di * 4, null, 0);
+            q_off += n;
+        }
+    }
     const att = try o.arena.of(f32, rows * d.heads * hd);
     const graphed = o.window and staged != null;
     var off: usize = 0;
@@ -396,88 +408,19 @@ pub fn sparse(
         const cap = g.c.layout.cap;
         const pos = g.pos;
         const at_pos = dev_pos + off * 4;
-        try o.qkRope(
-            forward.at(keys, off * d.kv_heads * hd),
-            d.kv_heads * hd,
-            hd,
-            s.k_norm,
-            d.eps,
-            n,
-            d.kv_heads,
-            hd,
-            d.rotary,
-            d.theta,
-            at_pos,
-            null,
-            kv.k,
-            cap,
-        );
+        try qkApply(o, forward.at(keys, off * d.kv_heads * hd), d.kv_heads * hd, hd, s.k_norm, d.eps, n, d.kv_heads, hd, d.rotary, d.theta, at_pos, g.media, null, kv.k, cap);
         if (graphed) {
             try o.kvWriteAt(forward.at(values, off * d.kv_heads * hd), kv.v, n, d.kv_heads, hd, cap, at_pos);
             const raw = try take(o, m.act, n * di);
             try o.copyCols(forward.at(idx, off * width), width, d.index_heads * di, raw.ptr, n, di);
             try o.kvWriteAt(raw, kv.raw, n, 1, di, cap, at_pos);
-            try o.l.fn_idx_pool_at(
-                @ptrFromInt(kv.raw),
-                @ptrFromInt(kv.pooled),
-                @ptrFromInt(s.ik_norm),
-                kind,
-                @ptrFromInt(at_pos),
-                @intCast(n),
-                @intCast(di),
-                @intCast(d.index_ratio),
-                @intCast(d.rotary),
-                d.theta,
-                d.eps,
-                o.stream,
-            );
         } else {
             try o.kvWrite(forward.at(values, off * d.kv_heads * hd), kv.v, n, d.kv_heads, hd, cap, pos);
-            try o.copyCols(
-                forward.at(idx, off * width),
-                width,
-                d.index_heads * di,
-                kv.raw + pos * di * m.act.size(),
-                n,
-                di,
-            );
-            const blocks = (pos + n) / d.index_ratio;
-            const pooled = g.c.pooled;
-            if (blocks > pooled) try o.l.fn_idx_pool(
-                @ptrFromInt(kv.raw),
-                @ptrFromInt(kv.pooled + pooled * di * m.act.size()),
-                @ptrFromInt(s.ik_norm),
-                kind,
-                @intCast(pooled),
-                @intCast(blocks - pooled),
-                @intCast(di),
-                @intCast(d.index_ratio),
-                @intCast(d.rotary),
-                d.theta,
-                d.eps,
-                o.stream,
-            );
+            try o.copyCols(forward.at(idx, off * width), width, d.index_heads * di, kv.raw + pos * di * m.act.size(), n, di);
         }
-        const r: ?Rows = if (staged) |st| .{
-            .ends = st.ends + off * 4,
-            .complete = st.complete + off * 4,
-            .bound = st.bound,
-        } else null;
-        try attend(
-            o,
-            m,
-            d,
-            kv,
-            cap,
-            q32 + off * d.heads * hd * 4,
-            iq + off * d.index_heads * di * 4,
-            att + off * d.heads * hd * 4,
-            n,
-            pos,
-            host,
-            r,
-            graphed,
-        );
+        try poolApply(o, kv, s.ik_norm, kind, m.act.size(), d, pos, n, g.c.pooled, at_pos, graphed, g.media);
+        const r: ?Rows = if (staged) |st| .{ .ends = st.ends + off * 4, .complete = st.complete + off * 4, .bound = st.bound } else null;
+        try attend(o, m, d, kv, cap, q32 + off * d.heads * hd * 4, iq + off * d.index_heads * di * 4, att + off * d.heads * hd * 4, n, pos, host, r, graphed);
         off += n;
     }
     const gated = try take(o, m.act, rows * d.heads * hd);

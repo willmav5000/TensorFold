@@ -13,6 +13,7 @@ const head_mod = @import("head.zig");
 const mixers = @import("mixers.zig");
 const index = @import("../index.zig");
 const gdn = @import("gdn_replay.zig");
+const vision = @import("vision.zig");
 
 pub const Options = struct {
     device: c_int = 0,
@@ -92,6 +93,8 @@ pub const Engine = struct {
     narrowed: ?usize = null,
     /// The cache slots' DeltaNet plans (null: a window keeps its state a row, from the snapshots).
     gdn: ?*gdn.Slots = null,
+    /// Optional Qwen-VL image & video vision tower (--vision; rank 0 holds weights, followers hold splice kernel).
+    vision: ?*vision.Vision = null,
 
     /// `load`, this rank's failure heard by the other ranks at the step they wait at.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, o: Options) !*Engine {
@@ -116,6 +119,7 @@ pub const Engine = struct {
         e.io = io;
         e.o = o;
         e.tail = null;
+        e.vision = null;
         e.stopped = false;
         e.driver = try hip.Runtime.open();
         errdefer e.driver.close();
@@ -220,6 +224,7 @@ pub const Engine = struct {
             },
         );
         e.graphs.deinit();
+        if (e.vision) |v| v.deinit();
         if (e.tail) |*t| t.deinit();
         if (e.gdn) |p| {
             p.deinit();
@@ -386,27 +391,12 @@ pub const Engine = struct {
                 if (!linear) continue;
                 const from = c.snapshot(i, kept - 1);
                 const to = c.linearAt(i);
-                try hip.runtime.check(e.driver.api.hipMemcpyDtoDAsync(
-                    @ptrFromInt(to.conv),
-                    @ptrFromInt(from.conv),
-                    l.conv_bytes,
-                    s,
-                ));
-                try hip.runtime.check(e.driver.api.hipMemcpyDtoDAsync(
-                    @ptrFromInt(to.state),
-                    @ptrFromInt(from.state),
-                    l.state_bytes,
-                    s,
-                ));
+                try hip.runtime.check(e.driver.api.hipMemcpyDtoDAsync(@ptrFromInt(to.conv), @ptrFromInt(from.conv), l.conv_bytes, s));
+                try hip.runtime.check(e.driver.api.hipMemcpyDtoDAsync(@ptrFromInt(to.state), @ptrFromInt(from.state), l.state_bytes, s));
             }
         }
         const row = l.tail_bytes / l.tail_rows;
-        try hip.runtime.check(e.driver.api.hipMemcpyDtoDAsync(
-            @ptrFromInt(c.tail()),
-            @ptrFromInt(c.cin.base() + kept * row),
-            l.tail_bytes,
-            s,
-        ));
+        try hip.runtime.check(e.driver.api.hipMemcpyDtoDAsync(@ptrFromInt(c.tail()), @ptrFromInt(c.cin.base() + kept * row), l.tail_bytes, s));
     }
 
     /// A prompt's `tokens` from `c.len` into `c`, kept: the final rows of the last of them.
@@ -416,10 +406,14 @@ pub const Engine = struct {
 
     /// `prompt`, the state before each of `marks`' rows written aside (forward.Mark, rows ascending).
     pub fn promptMarked(e: *Engine, c: *cache.Caches, tokens: []const u32, marks: []const forward.Mark) !forward.Out {
+        return e.promptWith(c, tokens, marks, null);
+    }
+
+    /// `promptMarked` with an optional multimodal `media` view for vision splicing and 3D M-RoPE.
+    pub fn promptWith(e: *Engine, c: *cache.Caches, tokens: []const u32, marks: []const forward.Mark, media: ?vision.MediaView) !forward.Out {
         if (e.tail) |*t| t.host_done = false;
         if (e.stopped) return error.GroupStopped;
-        // the next chunk staged while the last forward runs, in staging that forward's uploads no longer read
-        const segs = [_]forward.Seg{.{ .c = c, .tokens = tokens, .pos = c.len, .marks = marks }};
+        const segs = [_]forward.Seg{.{ .c = c, .tokens = tokens, .pos = c.len, .marks = marks, .media = media }};
         // the MTP head uploads its prompt rows after the forward: an upper stage that cannot hold them falls back
         e.host.head_rows = if (e.weights.model.mtp != null and e.weights.model.taps.n == 0) tokens.len else 0;
         defer e.host.head_rows = 0;
@@ -455,6 +449,7 @@ pub const Engine = struct {
     pub fn choose(e: *Engine, segs: []const forward.Seg) !Pick {
         e.chosen = null;
         if (!e.graphed) return .eager;
+        for (segs) |g| if (g.media != null) return .eager;
         const before = e.graphs.entries.items.len;
         const entry = try e.graphs.find(try keyOf(e, segs));
         e.chosen = entry;

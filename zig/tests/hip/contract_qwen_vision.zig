@@ -9,7 +9,7 @@ const c = core.contract.spec;
 const g = core.contract.gates;
 const sums = core.contract.rows;
 const rope = @import("contract_qwen_rope_ref.zig");
-const Kind = enum { linear, embed, norm, qkv, attention, gelu_tanh, gelu_erf, residual, cast, text_rope, leaky_attention };
+const Kind = enum { linear, embed, norm, qkv, qkv72, attention, attention72, splice, gelu_tanh, gelu_erf, residual, cast, text_rope, leaky_attention };
 pub const Profile = enum { full, smoke };
 const kinds = std.enums.values(Kind);
 const control_symbols = [_][:0]const u8{ "tf_ctl_qvh_qkv_unrounded", "tf_ctl_qvh_text_trig_unrounded", "tf_ctl_qvh_text_products_unrounded" };
@@ -23,8 +23,14 @@ const row_smoke = [_]c.Shape{.{ .rows = 3, .n = 65, .k = 65 }};
 const row_full = [_]c.Shape{ .{ .rows = 7, .n = 768, .k = 768 }, .{ .rows = 4, .n = 1024, .k = 1024 }, .{ .rows = 3, .n = 4096, .k = 4096 } };
 const qkv_smoke = [_]c.Shape{.{ .rows = 5, .n = 2, .k = 64 }};
 const qkv_full = [_]c.Shape{ .{ .rows = 196, .n = 12, .k = 64 }, .{ .rows = 256, .n = 16, .k = 64 }, .{ .rows = 16384, .n = 16, .k = 64 } };
+const qkv72_smoke = [_]c.Shape{.{ .rows = 5, .n = 2, .k = 72 }};
+const qkv72_full = [_]c.Shape{ .{ .rows = 196, .n = 16, .k = 72 }, .{ .rows = 256, .n = 16, .k = 72 } };
 const att_smoke = [_]c.Shape{.{ .rows = 65, .n = 2, .k = 64 }};
 const att_full = [_]c.Shape{ .{ .rows = 196, .n = 12, .k = 64 }, .{ .rows = 1024, .n = 16, .k = 64 }, .{ .rows = 16384, .n = 16, .k = 64 } };
+const att72_smoke = [_]c.Shape{.{ .rows = 65, .n = 2, .k = 72 }};
+const att72_full = [_]c.Shape{ .{ .rows = 196, .n = 16, .k = 72 }, .{ .rows = 1024, .n = 16, .k = 72 } };
+const splice_smoke = [_]c.Shape{.{ .rows = 5, .n = 64, .k = 4 }};
+const splice_full = [_]c.Shape{ .{ .rows = 16, .n = 2048, .k = 4 }, .{ .rows = 65, .n = 2048, .k = 1 } };
 const text_smoke = [_]c.Shape{.{ .rows = 3, .n = 2, .k = 256 }};
 const text_full = [_]c.Shape{ .{ .rows = 7, .n = 8, .k = 256 }, .{ .rows = 256, .n = 16, .k = 256 } };
 
@@ -32,7 +38,10 @@ fn spec(k: Kind, p: Profile) c.Spec {
     const served: []const c.Shape = switch (k) {
         .linear => if (p == .smoke) &dot_smoke else &dot_full,
         .qkv => if (p == .smoke) &qkv_smoke else &qkv_full,
+        .qkv72 => if (p == .smoke) &qkv72_smoke else &qkv72_full,
         .attention, .leaky_attention => if (p == .smoke) &att_smoke else &att_full,
+        .attention72 => if (p == .smoke) &att72_smoke else &att72_full,
+        .splice => if (p == .smoke) &splice_smoke else &splice_full,
         .text_rope => if (p == .smoke) &text_smoke else &text_full,
         else => if (p == .smoke) &row_smoke else &row_full,
     };
@@ -44,7 +53,7 @@ fn spec(k: Kind, p: Profile) c.Spec {
     return .{
         .name = names[@backingInt(k)],
         .accum = switch (k) {
-            .linear, .norm, .attention, .leaky_attention => .f32,
+            .linear, .norm, .attention, .attention72, .leaky_attention => .f32,
             else => .none,
         },
         .depth = depth,
@@ -112,7 +121,7 @@ pub fn createProfile(a: std.mem.Allocator, r: *const hip.Runtime, s: hip.Stream,
     for (&b.cases) |*x| {
         var registration = spec(x.kind, profile);
         if (x.control_name) |name| registration.name = name;
-        try list.append(a, .{ .spec = registration, .ctx = x, .vt = if (x.kind == .qkv or x.kind == .text_rope) &Case.rot_vt else &Case.vt, .control = if (x.control_fn != null) .shapes else if (x.kind == .leaky_attention) .nonfinite else null });
+        try list.append(a, .{ .spec = registration, .ctx = x, .vt = if (x.kind == .qkv or x.kind == .qkv72 or x.kind == .text_rope) &Case.rot_vt else &Case.vt, .control = if (x.control_fn != null) .shapes else if (x.kind == .leaky_attention) .nonfinite else null });
     }
     return b;
 }
@@ -175,8 +184,10 @@ pub const Case = struct {
     pub fn prepare(t: *Case, s: c.Shape, fill: g.Fill, seed: u64) !bool {
         if (s.rows == 0 or s.rows > 16384 or s.n == 0 or s.n > 8192 or s.k == 0 or s.k > 8192) return false;
         if ((t.kind == .qkv or t.kind == .attention or t.kind == .leaky_attention) and (s.k != 64 or s.n > 32)) return false;
+        if ((t.kind == .qkv72 or t.kind == .attention72) and (s.k != 72 or s.n > 32)) return false;
+        if (t.kind == .splice and (s.k > 4 or s.n * s.k > 65536)) return false;
         if (t.kind == .text_rope and (s.k != 256 or s.n > 32)) return false;
-        if (t.kind != .linear and t.kind != .qkv and t.kind != .attention and t.kind != .leaky_attention and t.kind != .text_rope and s.n != s.k) return false;
+        if (t.kind != .linear and t.kind != .qkv and t.kind != .qkv72 and t.kind != .attention and t.kind != .attention72 and t.kind != .splice and t.kind != .leaky_attention and t.kind != .text_rope and s.n != s.k) return false;
         t.rig.reset();
         _ = t.arena.reset(.retain_capacity);
         t.shape = s;
@@ -186,24 +197,28 @@ pub const Case = struct {
         const rng = prng.random();
         const a = t.arena.allocator();
         const heads = s.n;
-        const width = if (t.kind == .qkv or t.kind == .attention or t.kind == .leaky_attention or t.kind == .text_rope) heads * s.k else s.n;
+        const is_qkv = t.kind == .qkv or t.kind == .qkv72;
+        const is_att = t.kind == .attention or t.kind == .attention72 or t.kind == .leaky_attention;
+        const width = if (is_qkv or is_att or t.kind == .text_rope or t.kind == .splice) heads * s.k else s.n;
         const n = s.rows * width;
-        t.x = try t.array(if (t.kind == .linear) s.rows * s.k else if (t.kind == .qkv) 3 * n else n, rng, 0.75, t.kind == .linear or t.kind == .norm or t.kind == .text_rope);
-        t.bias = try t.array(if (t.kind == .qkv) 3 * width else width, rng, 0.125, true);
+        t.x = try t.array(if (t.kind == .linear) s.rows * s.k else if (t.kind == .splice) s.rows * s.n else if (is_qkv) 3 * n else n, rng, 0.75, t.kind == .linear or t.kind == .norm or t.kind == .text_rope or t.kind == .splice);
+        t.bias = try t.array(if (is_qkv) 3 * width else width, rng, 0.125, true);
         t.w = try t.array(if (t.kind == .linear) s.n * s.k else if (t.kind == .embed) 4 * width else width, rng, if (t.kind == .linear) 0.125 else 1, true);
         t.y = try t.array(n, rng, 0.5, true);
         t.z = try t.array(n, rng, 0.5, true);
         if (fill == .nonfinite) {
             const special = [_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) };
-            for (special, 0..) |value, i| if (i * width < t.x.len) {
-                t.x[i * width] = value;
+            const stride = if (t.kind == .splice) s.n else width;
+            for (special, 0..) |value, i| if (i * stride < t.x.len) {
+                t.x[i * stride] = value;
             };
         }
-        if (t.kind == .attention or t.kind == .leaky_attention) {
+        if (is_att) {
+            const hd = s.k;
             for (t.x, t.y, t.z, 0..) |*q, *k, *v, i| {
-                const row = (i / 64) % s.rows;
-                const h = i / (64 * s.rows);
-                const d = i % 64;
+                const row = (i / hd) % s.rows;
+                const h = i / (hd * s.rows);
+                const d = i % hd;
                 const image: usize = @intFromBool(row >= t.split());
                 const local = if (image == 0) row else row - t.split();
                 q.* = b16(@as(f64, @floatFromInt((local * 11 + d * 3 + h * 7) % 31)) / 32 - 0.5 + @as(f64, @floatFromInt(image)));
@@ -214,6 +229,11 @@ pub const Case = struct {
             t.inp[0] = try t.input(t.x, true);
             t.inp[1] = try t.input(t.y, true);
             t.inp[2] = try t.input(t.z, true);
+        } else if (t.kind == .splice) {
+            t.idx = try a.alloc(i32, s.rows);
+            for (t.idx, 0..) |*m, r| m.* = if (r % 2 == 0) @intCast(r) else -1;
+            t.inp[0] = try t.input(t.x, true);
+            t.inp[1] = try t.rig.input(std.mem.sliceAsBytes(t.idx));
         } else if (t.kind == .embed) {
             t.idx = try a.alloc(i32, s.rows * 4);
             t.weights = try a.alloc(f64, s.rows * 4);
@@ -226,16 +246,18 @@ pub const Case = struct {
             t.inp[2] = try t.input(t.w, false);
             t.inp[3] = try t.rig.input(std.mem.sliceAsBytes(t.idx));
             t.inp[4] = try t.input(t.weights, false);
-        } else if (t.kind == .qkv) {
+        } else if (is_qkv) {
+            const half = s.k / 2;
+            const quarter = half / 2;
             t.pos = try a.alloc(i32, s.rows * 2);
             for (t.pos, 0..) |*p, i| p.* = @intCast((i * 7 + i / 2) % 53);
-            t.weights = try a.alloc(f64, 16);
-            for (t.weights, 0..) |*v, i| v.* = @as(f32, @floatCast(1 / std.math.pow(f64, 10000, @as(f64, @floatFromInt(i)) / 16)));
+            t.weights = try a.alloc(f64, quarter);
+            for (t.weights, 0..) |*v, i| v.* = @as(f32, @floatCast(1 / std.math.pow(f64, 10000, @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(quarter)))));
             if (fill != .nonfinite) {
                 t.x[0] = @as(f32, 0.1684);
-                t.x[32] = 0.40625;
+                t.x[half] = 0.40625;
                 t.bias[0] = 0;
-                t.bias[32] = 0;
+                t.bias[half] = 0;
                 t.pos[0] = 1;
             }
             t.inp[0] = try t.input(t.x, false);
@@ -257,13 +279,13 @@ pub const Case = struct {
             t.inp[1] = try t.input(t.w, false);
             t.inp[2] = try t.input(t.bias, false);
         }
-        if (t.kind == .qkv or t.kind == .text_rope) t.rotations = try rope.tables(a, t);
-        t.out[0] = try t.rig.output(t.count() * c.size(spec(t.kind, t.profile).out) / @as(usize, if (t.kind == .qkv) 3 else 1));
-        if (t.kind == .qkv) {
+        if (is_qkv or t.kind == .text_rope) t.rotations = try rope.tables(a, t);
+        t.out[0] = try t.rig.output(t.count() * c.size(spec(t.kind, t.profile).out) / @as(usize, if (is_qkv) 3 else 1));
+        if (is_qkv) {
             t.out[1] = try t.rig.output(n * 2);
             t.out[2] = try t.rig.output(n * 2);
         }
-        if (t.kind == .residual) {
+        if (t.kind == .residual or t.kind == .splice) {
             t.initial = try a.alloc(u8, n * 2);
             for (t.y, 0..) |value, i| kit.put(.bf16, t.initial, i, value);
         }
@@ -272,7 +294,12 @@ pub const Case = struct {
 
     pub fn count(t: *Case) usize {
         const s = t.shape;
-        return s.rows * s.n * @as(usize, (if (t.kind == .qkv) 192 else if (t.kind == .attention or t.kind == .leaky_attention) 64 else if (t.kind == .text_rope) 256 else 1));
+        return s.rows * s.n * @as(usize, switch (t.kind) {
+            .qkv, .qkv72 => 3 * s.k,
+            .attention, .attention72, .leaky_attention, .splice => s.k,
+            .text_rope => 256,
+            else => 1,
+        });
     }
 
     pub fn run(t: *Case) !void {
@@ -299,11 +326,15 @@ pub const Case = struct {
             .linear => try k.linear(stream, p[0], p[1], o[0], s.rows, s.n, s.k),
             .embed => try k.embed(stream, p[0], p[1], p[2], p[3], p[4], o[0], s.rows, s.n),
             .norm => try k.layernorm(stream, p[0], p[1], p[2], o[0], s.rows, s.n, 1e-6),
-            .qkv => try k.qkv(stream, p[0], p[1], p[2], p[3], o[0], o[1], o[2], s.rows, s.n),
-            .attention => {
+            .qkv, .qkv72 => try k.qkvHd(stream, p[0], p[1], p[2], p[3], o[0], o[1], o[2], s.rows, s.n, s.k),
+            .attention, .attention72 => {
                 const first = t.split();
-                try k.attention(stream, p[0], p[1], p[2], o[0], s.rows, s.n, 0, first);
-                if (first < s.rows) try k.attention(stream, p[0], p[1], p[2], o[0], s.rows, s.n, first, s.rows - first);
+                try k.attentionHd(stream, p[0], p[1], p[2], o[0], s.rows, s.n, 0, first, s.k);
+                if (first < s.rows) try k.attentionHd(stream, p[0], p[1], p[2], o[0], s.rows, s.n, first, s.rows - first, s.k);
+            },
+            .splice => {
+                try t.rig.put(o[0], t.initial);
+                try k.splice(stream, p[0], p[1], .{ .ptr = o[0], .kind = .bf16 }, 0, s.rows, s.rows, s.n, s.k);
             },
             .leaky_attention => try k.attention(stream, p[0], p[1], p[2], o[0], s.rows, s.n, 0, s.rows),
             .gelu_tanh, .gelu_erf => try k.gelu(stream, p[0], p[2], o[0], s.rows, s.n, t.kind == .gelu_tanh),
@@ -364,27 +395,39 @@ pub const Case = struct {
                 for (0..4) |j| p = b16(p + b16(t.w[@as(usize, @intCast(t.idx[r * 4 + j])) * width + d] * b16(t.weights[r * 4 + j])));
                 out.* = b16(t.x[i] + t.bias[d]) + p;
             },
-            .qkv => for (0..3) |which| {
-                for (0..s.n) |h| {
-                    for (0..s.rows) |r| {
-                        for (0..64) |d| {
-                            const src = r * 3 * s.n * 64 + which * s.n * 64 + h * 64;
-                            const j = d % 32;
-                            const dst = ((which * s.n + h) * s.rows + r) * 64 + d;
-                            if (which == 2) {
-                                want[dst] = t.x[src + d] + t.bias[which * s.n * 64 + h * 64 + d];
-                                continue;
+            .qkv, .qkv72 => {
+                const hd = s.k;
+                const half = hd / 2;
+                const quarter = half / 2;
+                for (0..3) |which| {
+                    for (0..s.n) |h| {
+                        for (0..s.rows) |r| {
+                            for (0..hd) |d| {
+                                const src = r * 3 * s.n * hd + which * s.n * hd + h * hd;
+                                const j = d % half;
+                                const dst = ((which * s.n + h) * s.rows + r) * hd + d;
+                                if (which == 2) {
+                                    want[dst] = t.x[src + d] + t.bias[which * s.n * hd + h * hd + d];
+                                    continue;
+                                }
+                                const angle = @as(f32, @floatFromInt(t.pos[r * 2 + j / quarter])) * @as(f32, @floatCast(t.weights[j % quarter]));
+                                const a = b16(t.x[src + d] + t.bias[which * s.n * hd + h * hd + d]);
+                                const other = if (d < half) d + half else d - half;
+                                const b = b16(t.x[src + other] + t.bias[which * s.n * hd + h * hd + other]);
+                                want[dst] = a * @cos(@as(f64, angle)) + (if (d < half) -b else b) * @sin(@as(f64, angle));
                             }
-                            const angle = @as(f32, @floatFromInt(t.pos[r * 2 + j / 16])) * @as(f32, @floatCast(t.weights[j % 16]));
-                            const a = b16(t.x[src + d] + t.bias[which * s.n * 64 + h * 64 + d]);
-                            const other = if (d < 32) d + 32 else d - 32;
-                            const b = b16(t.x[src + other] + t.bias[which * s.n * 64 + h * 64 + other]);
-                            want[dst] = a * @cos(@as(f64, angle)) + (if (d < 32) -b else b) * @sin(@as(f64, angle));
                         }
                     }
                 }
             },
-            .attention, .leaky_attention => try t.attentionRef(want, mag, acc, order, terms),
+            .attention, .attention72, .leaky_attention => try t.attentionRef(want, mag, acc, order, terms),
+            .splice => for (0..s.rows) |r| {
+                const m = t.idx[r];
+                for (0..s.n * s.k) |col| {
+                    const dst = r * s.n * s.k + col;
+                    want[dst] = if (m >= 0) t.x[@as(usize, @intCast(m)) * s.n + col % s.n] else t.y[dst];
+                }
+            },
             .text_rope => for (want, 0..) |*out, i| {
                 const d = i % 256;
                 const r = (i / 256) % s.rows;
@@ -417,6 +460,8 @@ pub const Case = struct {
 
     fn attentionRef(t: *Case, want: []f64, mag: []f64, acc: c.Accum, order: g.Order, terms: []f64) !void {
         const s = t.shape;
+        const hd = s.k;
+        const scale: f64 = @as(f32, 1.0 / @sqrt(@as(f32, @floatFromInt(hd))));
         const boundary = t.split();
         for (0..s.n) |h| {
             for (0..s.rows) |r| {
@@ -426,8 +471,8 @@ pub const Case = struct {
                 var maximum: f64 = -std.math.inf(f64);
                 var bad = false;
                 for (0..@min(span, 8)) |j| {
-                    for (terms[0..64], 0..) |*v, d| v.* = t.x[(h * s.rows + r) * 64 + d] * t.y[(h * s.rows + start + j) * 64 + d];
-                    scores[j] = b16(b16(total(terms[0..64], acc, order)) * 0.125);
+                    for (terms[0..hd], 0..) |*v, d| v.* = t.x[(h * s.rows + r) * hd + d] * t.y[(h * s.rows + start + j) * hd + d];
+                    scores[j] = b16(b16(total(terms[0..hd], acc, order)) * scale);
                     bad = bad or !std.math.isFinite(scores[j]);
                     maximum = @max(maximum, scores[j]);
                 }
@@ -437,20 +482,20 @@ pub const Case = struct {
                     for (terms[0..span], 0..) |*v, j| v.* = @exp(scores[j % 8] - maximum);
                     denominator = total(terms[0..span], acc, order);
                 }
-                for (0..64) |d| {
-                    const dst = (r * s.n + h) * 64 + d;
+                for (0..hd) |d| {
+                    const dst = (r * s.n + h) * hd + d;
                     var value: f64 = 0;
                     var magnitude: f64 = 0;
                     for (0..@min(span, 8)) |j| {
                         const p = b16(@exp(scores[j] - maximum) / denominator);
-                        const term = p * t.z[(h * s.rows + start + j) * 64 + d];
+                        const term = p * t.z[(h * s.rows + start + j) * hd + d];
                         value += term * @as(f64, @floatFromInt((span + 7 - j) / 8));
                         magnitude += @abs(term) * @as(f64, @floatFromInt((span + 7 - j) / 8));
                     }
                     if (acc != .none) {
                         for (terms[0..span], 0..) |*v, j| {
                             const p = b16(@exp(scores[j % 8] - maximum) / denominator);
-                            v.* = p * t.z[(h * s.rows + start + j % 8) * 64 + d];
+                            v.* = p * t.z[(h * s.rows + start + j % 8) * hd + d];
                         }
                         value = total(terms[0..span], acc, order);
                     }

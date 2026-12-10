@@ -29,7 +29,49 @@ pub fn offer(tower: anytype) ?api.Vision {
         out.markers = @as(*const [1]u32, @ptrCast(&x.c.image_token));
     }
     if (comptime @hasDecl(T, "part_type")) out.part_type = T.part_type;
+    if (comptime @hasDecl(T, "prepareVideo")) if (x.video_ids) |*vm| {
+        out.video = .{
+            .prepare = Video(T).prepare,
+            .video_token = vm[1],
+            .group_open = vm[0],
+            .group_close = vm[2],
+            .markers = vm,
+            .video_tokens = x.limits.video_tokens,
+            .max_videos = x.limits.max_videos,
+            .max_frames = x.limits.max_frames,
+        };
+        if (comptime @hasDecl(T, "video_time_first")) out.video.?.time_first = vm[1];
+        if (comptime @hasDecl(T, "video_groups_replace_markers")) out.video.?.groups_replace_markers = true;
+    };
     return out;
+}
+
+/// Adapts a family tower's `prepareVideo` to `api.VideoSource` / `api.PreparedVideo`.
+fn Video(comptime T: type) type {
+    return struct {
+        src: api.VideoSource,
+
+        fn decode(c: *anyopaque, indices: []const u32, sink: *T.video.Sink) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(c));
+            const into = struct {
+                fn take(s: *anyopaque, k: usize, rgb: []const u8, w: u32, h: u32, stride: usize) anyerror!void {
+                    const g: *T.video.Sink = @ptrCast(@alignCast(s));
+                    try g.take(k, rgb, w, h, stride);
+                }
+            }.take;
+            try self.src.decode(self.src.ctx, indices, .{ .ctx = sink, .take = into });
+        }
+
+        fn prepare(ctx: *anyopaque, a: std.mem.Allocator, src: api.VideoSource, max_tokens: u32, max_frames: u32) anyerror!api.PreparedVideo {
+            const t: *T = @ptrCast(@alignCast(ctx));
+            var ad: @This() = .{ .src = src };
+            const s: T.video.Source = .{ .frames = src.frames, .rate_num = src.rate_num, .rate_den = src.rate_den, .width = src.width, .height = src.height, .ctx = &ad, .decode = decode };
+            const p = try t.prepareVideo(a, s, max_tokens, max_frames);
+            const groups = try a.alloc(api.PreparedImage, p.groups.len);
+            for (groups, p.groups) |*g, q| g.* = .{ .pixels = q.pixels, .gh = q.gh, .gw = q.gw, .tokens = q.tokens, .hash = q.hash };
+            return .{ .groups = groups, .times = p.times };
+        }
+    };
 }
 
 test "a marker-free image offer reserves its placeholder without adding wrapper tokens" {
@@ -71,4 +113,39 @@ test "a tower with markers offers them, and its limits reach the host" {
     try std.testing.expectEqualSlices(u32, &.{ 8, 9, 10 }, v.markers);
     try std.testing.expectEqual(@as(u32, 256), v.image_tokens);
     try std.testing.expectEqual(@as(u32, 3), v.max_images);
+    try std.testing.expect(v.video == null);
+}
+
+test "a tower with video_ids and prepareVideo exposes api.VideoOffer with Qwen time-first markers" {
+    const core = @import("core");
+    const Tower = struct {
+        pub const video = core.qwen_vl.video;
+        pub const video_time_first = true;
+        pub const video_groups_replace_markers = true;
+        c: struct { image_token: u32 } = .{ .image_token = 50 },
+        limits: api.VisionOpen = .{ .image_tokens = 1024, .max_images = 4, .video_tokens = 8192, .max_videos = 2, .max_frames = 64 },
+        markers: [3]u32 = .{ 48, 50, 49 },
+        video_ids: ?[3]u32 = .{ 48, 51, 49 },
+        pub fn prepare(_: *@This(), _: std.mem.Allocator, _: []const u8, _: u32) !api.PreparedImage {
+            return error.Unused;
+        }
+        pub fn prepareVideo(_: *@This(), _: std.mem.Allocator, _: video.Source, _: u32, _: u32) !video.Prepared {
+            return error.Unused;
+        }
+        pub fn explain(_: anyerror) ?[]const u8 {
+            return null;
+        }
+    };
+    var tower: Tower = .{};
+    const v = offer(@as(?*Tower, &tower)).?;
+    const vo = v.video.?;
+    try std.testing.expectEqual(@as(u32, 51), vo.video_token);
+    try std.testing.expectEqual(@as(u32, 48), vo.group_open);
+    try std.testing.expectEqual(@as(u32, 49), vo.group_close);
+    try std.testing.expectEqual(@as(?u32, 51), vo.time_first);
+    try std.testing.expect(vo.groups_replace_markers);
+    try std.testing.expectEqualSlices(u32, &.{ 48, 51, 49 }, vo.markers);
+    try std.testing.expectEqual(@as(u32, 8192), vo.video_tokens);
+    try std.testing.expectEqual(@as(u32, 2), vo.max_videos);
+    try std.testing.expectEqual(@as(u32, 64), vo.max_frames);
 }

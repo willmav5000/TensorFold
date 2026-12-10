@@ -111,6 +111,7 @@ pub fn run(e: *Engine, o: hip.ops.Ops, segs: []const forward.Seg, streams: hip.o
     const ctx: Ctx = .{ .e = e, .o = o, .segs = segs, .streams = streams, .ones = ones };
     if (e.tail) |*t| {
         if (segs.len != 1) return error.TailSegments;
+        if (segs[0].media != null) return Ctx.body(ctx);
         return t.submit(head.Out, .{ .phase = .head, .rows = segs[0].tokens.len }, e.stream, ctx, Ctx.body);
     }
     return Ctx.body(ctx);

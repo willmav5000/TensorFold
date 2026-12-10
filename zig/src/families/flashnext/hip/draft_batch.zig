@@ -57,7 +57,7 @@ fn serial(f: *Fx, requests: []const be.DraftRequest) anyerror!void {
         e.stage_from = 0;
         e.arena.reset();
         const o = e.ops(&e.arena);
-        const seg = [_]forward.Seg{.{ .c = hc, .tokens = follow, .pos = start }};
+        const seg = [_]forward.Seg{.{ .c = hc, .tokens = follow, .pos = start, .media = lane.mediaView() }};
         var out = try @import("tail.zig").run(e, o, &seg, .{ .ptr = lane.streams.base(), .kind = m.act }, f.ones);
         var mixed = forward.at(out.mixed, (follow.len - 1) * m.dims.hidden);
         var streams = out.streams.ptr + (follow.len - 1) * row_bytes;
@@ -73,7 +73,7 @@ fn serial(f: *Fx, requests: []const be.DraftRequest) anyerror!void {
             lane.held[d] = tok[0];
             chained = d + 1;
             if (d + 1 == depth or prob[0] < stop_under) break;
-            const step = [_]forward.Seg{.{ .c = hc, .tokens = &tok, .pos = lane.caches.len + d }};
+            const step = [_]forward.Seg{.{ .c = hc, .tokens = &tok, .pos = lane.caches.len + d, .media = lane.mediaView() }};
             out = try @import("tail.zig").run(e, o, &step, .{ .ptr = streams, .kind = m.act }, f.ones);
             mixed = out.mixed;
             streams = out.streams.ptr;
@@ -125,7 +125,7 @@ fn batched(f: *Fx, requests: []const be.DraftRequest) anyerror!void {
             .row_at = rows,
             .row_n = follow.len,
         };
-        segs[n] = .{ .c = hc, .tokens = follow, .pos = lane.caches.len - follow.len };
+        segs[n] = .{ .c = hc, .tokens = follow, .pos = lane.caches.len - follow.len, .media = lane.mediaView() };
         rows += follow.len;
         n += 1;
     }
@@ -191,7 +191,7 @@ fn batched(f: *Fx, requests: []const be.DraftRequest) anyerror!void {
         for (active[0..active_n], 0..) |si, a| {
             const s = &slots[si];
             s.tok[0] = s.lane.held[step - 1];
-            step_segs[a] = .{ .c = s.hc, .tokens = &s.tok, .pos = s.lane.caches.len + step - 1 };
+            step_segs[a] = .{ .c = s.hc, .tokens = &s.tok, .pos = s.lane.caches.len + step - 1, .media = s.lane.mediaView() };
             try hip.runtime.check(e.driver.api.hipMemcpyDtoDAsync(
                 @ptrFromInt(step_rows + a * row_bytes),
                 @ptrFromInt(s.chain),

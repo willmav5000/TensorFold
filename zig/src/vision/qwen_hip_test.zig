@@ -47,9 +47,16 @@ test "LightOnOCR Qwen towers admit their separate graphs and account for widened
         previous = offset;
     }
     try std.testing.expectEqual(try v.scratchBytes(big, v.max_patches), sc.bytes);
-    var other = small;
-    other.hidden = 1152;
-    other.heads = 16;
+    var q4 = small;
+    q4.depth = 27;
+    q4.hidden = 1152;
+    q4.heads = 16;
+    q4.intermediate = 4304;
+    q4.out_hidden = 2048;
+    try v.check(q4);
+    try std.testing.expect(try v.weightBytes(q4) > try v.weightBytes(big));
+    var other = q4;
+    other.heads = 12;
     try std.testing.expectError(error.UnsupportedQwenVision, v.check(other));
     try std.testing.expectError(error.BadImagePatches, v.scratchBytes(small, 0));
     try std.testing.expectError(error.BadImagePatches, v.scratchBytes(small, v.max_patches + 1));

@@ -38,6 +38,12 @@ fn pagedState(e: *const Engine, at: state.Paged) !fw.State {
 
 /// TF_KV_SHARE: a kept state's slot (`e.share_pages`: its prefix's pages left to the store), at the window's last mark.
 pub fn shareSlot(e: *const Engine) u64 {
+    if (@import("cuda_snapshot_refs.zig").active(e)) {
+        const last = e.capacity - 1;
+        const edge = last / state.page_rows * state.page_rows;
+        // Before the preceding edge MTP can keep a full tail plus its window, without the capacity clamp.
+        return @max(e.stateBytes(last), if (edge > 0) e.stateBytes(edge - 1) else 0);
+    }
     return e.stateBytes(e.capacity - e.capacity % @import("cuda_native.zig").snap_grid);
 }
 
@@ -238,7 +244,7 @@ pub const Pages = struct {
         const free_seq = for (p.used) |u| {
             if (!u) break true;
         } else false;
-        const ok = free_seq and ((p.pool.classes == 1 and n > p.pool.total()) or p.pool.fitsAny(n));
+        const ok = free_seq and ((p.pool.classes == 1 and n > p.pool.total()) or p.pool.fitsAny(n) or (p.prompts != null and @import("cuda_snapshot_refs.zig").active(p.e) and p.pool.reclaim(n)));
         p.noteWait(n, prompt, max_tokens, ok, free_seq);
         return ok;
     }

@@ -11,6 +11,7 @@ pub const hashBytes = @import("cuda_rank_hash.zig").hashBytes;
 pub const Settings = struct {
     shared_expert: bool = true, // TF_GLM_SHARED_EXPERT: decode forks shared work with private scratch unless 0
     gather_post: bool = true, // TF_GLM_GATHER_POST: TP2 decode folds and posts in the RoCE tail unless 0
+    prefill_trace: ?[]const u8 = null,
     kv8: bool = false, // --kv-cache fp8, supplied by the native options rather than an environment override
     pages: bool = false, // TF_KV_PAGES as `open` resolves it (with the world and --kv-cache): every sequence on pages
     prompt_fixed_k: bool = false, // TF_GLM_PROMPT_K: one (default) or shape (experimental fixed K slices)
@@ -24,6 +25,7 @@ pub const Settings = struct {
     solo: bool = false, // TF_GLM_CHUNK_SOLO: 4096 (prompt buffers for two chunks a pass, while no stream decodes) or 2048
     index_nan: bool = false, // TF_GLM_INDEX_NAN: preserve NaN index scores only when explicitly enabled
     keep_seqs: bool = false, // TF_GLM_KEEP_SEQS: 1 (a released slot keeps its sequence for its next request)
+    kept_slot: bool = true, // TF_GLM_KEPT_SLOT: 1 (keep a finished slot's latent rows) or 0 (copy every keep)
     pair: bool = true, // TF_GLM_PROMPT_PAIR: 1 (while no stream decodes, a prompt step takes two chunks, each one's exchanges under the other's sites) or 0
     pair_experts: bool = false, // TF_GLM_PAIR_EXPERTS=1: paired chunks share 128-pair NVFP4 routed-expert items (0: two 64-pair passes)
     prefill_overlap: bool = false, // TF_GLM_PREFILL_OVERLAP=1: overlap final-layer tap exchange with next-chunk prep
@@ -76,6 +78,10 @@ pub const Settings = struct {
                 return error.BadSetting;
             }
         }
+        s.prefill_trace = @import("cuda_prefill_plan.zig").path(get("TF_GLM_PREFILL_TRACE")) catch {
+            problem.* = "TF_GLM_PREFILL_TRACE: a path without control characters";
+            return error.BadSetting;
+        };
         if (get("TF_GLM_PROMPT_K")) |v| {
             if (std.mem.eql(u8, v, "shape")) s.prompt_fixed_k = true else if (!std.mem.eql(u8, v, "one")) {
                 problem.* = "TF_GLM_PROMPT_K: one or shape";
@@ -145,6 +151,7 @@ pub const Settings = struct {
             return error.BadSetting;
         };
         if (get("TF_GLM_KEEP_SEQS")) |v| try readFlag(v, &s.keep_seqs, "TF_GLM_KEEP_SEQS: 0 or 1", problem);
+        s.kept_slot = try keptSlot(get, problem);
         if (get("TF_GLM_PAIR_EXPERTS")) |v| try readFlag(v, &s.pair_experts, "TF_GLM_PAIR_EXPERTS: 0 or 1", problem);
         if (get("TF_GLM_PREFILL_OVERLAP")) |v| try readFlag(v, &s.prefill_overlap, "TF_GLM_PREFILL_OVERLAP: 0 or 1", problem);
         if (get("TF_GLM_DSA_COLUMNS")) |v| try readFlag(v, &s.dsa_columns, "TF_GLM_DSA_COLUMNS: 0 or 1", problem);
@@ -248,6 +255,14 @@ pub const Settings = struct {
     }
 };
 
+/// TF_GLM_KEPT_SLOT=1 retains a finished sequence's latent rows; 0 restores copy-on-finish.
+pub fn keptSlot(get: *const fn ([:0]const u8) ?[]const u8, problem: *[]const u8) !bool {
+    const v = get("TF_GLM_KEPT_SLOT") orelse return true;
+    if (std.mem.eql(u8, v, "1")) return true;
+    if (std.mem.eql(u8, v, "0")) return false;
+    problem.* = "TF_GLM_KEPT_SLOT: 0 or 1";
+    return error.BadSetting;
+}
 /// The most ranks a world holds: rank 0's greedy pick gathers every rank's top-1 into one host array of this size.
 pub const max_world = 16;
 
@@ -275,7 +290,7 @@ pub fn toolPieces(s: *Settings, comptime get: *const fn ([:0]const u8) ?[]const 
 
 /// What every rank must agree on, as bytes the communicator carries.
 pub const Fingerprint = extern struct {
-    layout: u32 = 31, // this struct's version (30, plus dsa_columns)
+    layout: u32 = 33, // this struct's version (32, plus kept_slot)
     world: u32,
     rank: u32,
     kv8: u32 = 0,
@@ -309,6 +324,7 @@ pub const Fingerprint = extern struct {
     solo: u32 = 0, // TF_GLM_CHUNK_SOLO: rank 0's solo passes need the wider prompt buffers on every rank
     index_nan: u32 = 0, // every rank must use the same nonfinite score arithmetic
     keep_seqs: u32 = 0, // TF_GLM_KEEP_SEQS: every rank keeps a released slot's sequence alike
+    kept_slot: u32 = 1, // TF_GLM_KEPT_SLOT: every rank must retain and evict the same slot states
     l2pf: [4]u32 = @splat(0), // TF_GLM_L2PF's words: every rank prefetches alike, so none waits on a slower one's windows
     shared_expert: u32 = 1,
     gather_post: u32 = 1,
@@ -321,53 +337,9 @@ pub const Fingerprint = extern struct {
     program: [32]u8, // sha256 of this executable
     checkpoint: [64]u8, // hex digest of the checkpoint's metadata and every shard byte, through the digest cache
 
-    pub const Field = enum {
-        layout,
-        rank,
-        world,
-        index_nan,
-        keep_seqs,
-        kv8,
-        pages,
-        kv_split,
-        prompt_fixed_k,
-        tiled,
-        dsa_columns,
-        split,
-        kda_wide,
-        kda_pad,
-        kv_live_half,
-        pieces,
-        pair,
-        pair_experts,
-        prefill_overlap,
-        layers,
-        mtp,
-        mtp_chain,
-        vision,
-        video_tokens,
-        max_images,
-        max_videos,
-        max_frames,
-        roce_multi,
-        roce_wide,
-        draft_split,
-        index_share,
-        dflash2_one_sync,
-        kv_host,
-        solo,
-        l2pf,
-        shared_expert,
-        gather_post,
-        bits,
-        capacity,
-        heat_high,
-        heat_low,
-        kv_host_gib,
-        config,
-        program,
-        checkpoint,
-    };
+    prefill_trace: [32]u8 = @splat(0),
+
+    pub const Field = @import("cuda_rank_fields.zig").Field;
 
     pub fn of(
         world: usize,
@@ -409,6 +381,7 @@ pub const Fingerprint = extern struct {
             .solo = @intFromBool(s.solo),
             .index_nan = @intFromBool(s.index_nan),
             .keep_seqs = @intFromBool(s.keep_seqs),
+            .kept_slot = @intFromBool(s.kept_slot),
             .l2pf = s.l2pf.words(),
             .shared_expert = @intFromBool(s.shared_expert),
             .gather_post = @intFromBool(s.gather_post),
@@ -416,6 +389,7 @@ pub const Fingerprint = extern struct {
             .capacity = capacity,
             .heat_high = if (s.heat) |b| b.high_c else 0,
             .heat_low = if (s.heat) |b| b.low_c else 0,
+            .prefill_trace = traceDigest(s.prefill_trace),
             .config = config,
             .program = program,
             .checkpoint = std.fmt.bytesToHex(checkpoint_digest, .lower),
@@ -431,7 +405,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
     for (all, 0..) |f, r| {
         if (f.layout != all[0].layout) return .{ .field = .layout, .rank = r };
         if (f.rank != r) return .{ .field = .rank, .rank = r };
-        const fields = .{ "kv8", "pages", "kv_split", "prompt_fixed_k", "world", "tiled", "dsa_columns", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "pair", "pair_experts", "prefill_overlap", "layers", "mtp", "mtp_chain", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "draft_split", "index_share", "dflash2_one_sync", "kv_host", "solo", "index_nan", "keep_seqs", "l2pf", "shared_expert", "gather_post", "bits", "capacity", "heat_high", "heat_low", "kv_host_gib", "config", "program", "checkpoint" };
+        const fields = .{ "kv8", "pages", "kv_split", "prompt_fixed_k", "world", "tiled", "dsa_columns", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "pair", "pair_experts", "prefill_overlap", "layers", "mtp", "mtp_chain", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "draft_split", "index_share", "dflash2_one_sync", "kv_host", "solo", "index_nan", "keep_seqs", "kept_slot", "l2pf", "shared_expert", "gather_post", "bits", "capacity", "heat_high", "heat_low", "kv_host_gib", "config", "program", "checkpoint", "prefill_trace" };
         inline for (fields) |name| {
             if (!std.mem.eql(u8, std.mem.asBytes(&@field(f, name)), std.mem.asBytes(&@field(all[0], name))))
                 return .{ .field = @field(Fingerprint.Field, name), .rank = r };
@@ -534,4 +508,24 @@ fn readFlag(v: []const u8, out: *bool, msg: []const u8, problem: *[]const u8) !v
 test {
     _ = @import("cuda_rank_settings_test.zig");
     _ = @import("cuda_ranks_split_test.zig"); // TF_GLM_KV_SPLIT's reading and agreement
+}
+
+fn traceDigest(path: ?[]const u8) [32]u8 {
+    var digest: [32]u8 = @splat(0);
+    if (path) |p| std.crypto.hash.sha2.Sha256.hash(p, &digest, .{});
+    return digest;
+}
+test "GLM prefill ledger: ranks agree on off and exact path bytes" {
+    const t = std.testing;
+    var all = [_]Fingerprint{
+        Fingerprint.of(2, 0, .{}, 32768, true, @splat(0), @splat(0), @splat(0)),
+        Fingerprint.of(2, 1, .{}, 32768, true, @splat(0), @splat(0), @splat(0)),
+    };
+    try t.expect(mismatch(&all) == null);
+    all[1].prefill_trace = traceDigest("cold");
+    try t.expectEqual(Fingerprint.Field.prefill_trace, mismatch(&all).?.field);
+    all[0].prefill_trace = traceDigest("cold");
+    try t.expect(mismatch(&all) == null);
+    all[1].prefill_trace = traceDigest("other");
+    try t.expectEqual(Fingerprint.Field.prefill_trace, mismatch(&all).?.field);
 }

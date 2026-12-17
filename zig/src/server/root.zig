@@ -38,6 +38,7 @@ test {
     _ = @import("inkling2_chat_test.zig");
     _ = @import("inkling2_call_ids_test.zig");
     _ = @import("inkling2_template_override_test.zig");
+    _ = @import("inkling2_tool_only_test.zig");
     _ = @import("inkling2_reply_test.zig");
     _ = @import("inkling2_boundary_test.zig");
     _ = @import("inkling2_utf8_test.zig");
@@ -47,11 +48,15 @@ test {
     _ = @import("auth_scope_test.zig");
     _ = @import("family_sampling.zig");
     _ = @import("auth_scope_http_test.zig");
+    _ = @import("page_headers_test.zig");
     _ = @import("request_id.zig");
     _ = @import("request_id_test.zig");
     _ = @import("responses_count_test.zig");
     _ = @import("admission_cli.zig");
     _ = @import("connection_cli.zig");
+    _ = @import("vision_limits_cli.zig");
+    _ = @import("images_limits_test.zig");
+    _ = @import("images_limits_routes_test.zig");
     _ = @import("request_admission_test.zig");
     _ = @import("request_admission_http_test.zig");
     _ = @import("vision_markers_test.zig");
@@ -59,6 +64,8 @@ test {
     _ = @import("embedding_service_test.zig");
     _ = @import("readout_service_test.zig");
     _ = @import("http_limits_test.zig");
+    _ = @import("http_deadline_test.zig");
+    _ = @import("speech_metadata_test.zig");
     _ = @import("env_defaults_test.zig");
     _ = @import("done_times_test.zig");
     _ = @import("unread_test.zig");
@@ -83,6 +90,7 @@ test {
     _ = @import("responses_ws_events.zig");
     _ = @import("responses_ws_turn.zig");
     _ = @import("responses_ws_test.zig");
+    _ = @import("realtime_voice_test.zig");
     @import("std").testing.refAllDecls(@This());
     _ = @import("json");
     _ = @import("std_options.zig");
@@ -115,6 +123,8 @@ test {
     _ = @import("structural_tag.zig");
     _ = @import("cache_salt.zig");
     _ = @import("cache_salt_test.zig");
+    _ = @import("wsp_fields.zig");
+    _ = @import("wsp_route_test.zig");
     _ = @import("share_served_test.zig");
     _ = @import("pyrepr.zig");
     _ = @import("metrics.zig");
@@ -165,6 +175,7 @@ test {
     if (comptime @import("builtin").os.tag != .windows) _ = @import("images_progress_test.zig"); // the same
     if (comptime @import("builtin").os.tag != .windows) _ = @import("images_sequence_progress_test.zig"); // the same
     _ = @import("drama_cfg.zig");
+    _ = @import("hc_cascade_cli.zig");
     if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_cfg_test.zig");
     if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_stream_test.zig"); // over a Unix socket pair
     if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_tempo_http_test.zig");
@@ -218,6 +229,8 @@ test {
     _ = @import("media_fetch.zig");
     _ = @import("videos.zig");
     _ = @import("stream_preflight_test.zig");
+    _ = @import("parallel_tool_order_test.zig");
+    _ = @import("stream_context_http_test.zig");
     _ = @import("ids.zig");
     _ = @import("tool_call_ids_test.zig");
     _ = @import("tool_id_key.zig");
@@ -250,6 +263,7 @@ test {
     _ = @import("stream_scan_bench.zig");
     _ = @import("stream_memory_wire_test.zig");
     _ = @import("warm_reasoning_test.zig");
+    _ = @import("warm_prefix_test.zig");
     _ = @import("warm_hidden_tools_test.zig");
     _ = @import("warm_structured_test.zig");
     _ = @import("warm_tool_turn_test.zig");
@@ -458,6 +472,7 @@ test {
     _ = @import("prompt_memo_test.zig");
     _ = @import("glm_warm_cuts_test.zig");
     _ = @import("thinking_request_test.zig");
+    _ = @import("reasoning_effort_auto_test.zig");
     _ = @import("multipart_test.zig");
     _ = @import("query_test.zig");
     _ = @import("voice_cli.zig");
@@ -519,4 +534,12 @@ test {
     _ = @import("responses_strict_compat_test.zig");
     _ = @import("responses_strict_test.zig");
     _ = @import("clamp_max_tokens_test.zig");
+    _ = @import("sleep_wake_wiring_test.zig");
+}
+
+test {
+    _ = @import("stream_tool_endpoint_test.zig");
+    _ = @import("stream_tool_wire_test.zig");
+    _ = @import("stream_tool_order_test.zig");
+    _ = @import("stream_tool_capability_test.zig");
 }

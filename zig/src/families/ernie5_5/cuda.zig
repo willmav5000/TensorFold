@@ -24,6 +24,7 @@ pub const dspark_cuda = @import("cuda_dspark.zig");
 test {
     _ = @import("load_test.zig");
     _ = @import("pack_test.zig");
+    _ = @import("work_rows_test.zig");
     _ = @import("draw_test.zig");
     _ = @import("state.zig");
     _ = @import("pages.zig");
@@ -32,4 +33,6 @@ test {
     _ = @import("dspark_init_test.zig");
     _ = @import("tp.zig");
     _ = @import("follower.zig");
+    _ = @import("halves.zig");
+    _ = @import("forward.zig");
 }

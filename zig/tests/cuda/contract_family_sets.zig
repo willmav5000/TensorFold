@@ -25,7 +25,10 @@ pub const Sets = struct {
     ernie5_5_moe: *@import("contract_ernie5_5_moe.zig").Set,
     ernie5_5_dsp_tap: *@import("contract_ernie5_5_dsp_tap.zig").Set,
     ernie5_5_dsp_pick: *@import("contract_ernie5_5_dsp_pick.zig").Set,
+    ernie5_5_hca_lists: *@import("contract_ernie5_5_hca_lists.zig").Set,
+    ernie5_5_draw: *@import("contract_ernie5_5_draw.zig").Set,
     gigachat4_norm: *@import("contract_gigachat4_norm.zig").Set,
+    ernie5_5_moe_own: *@import("contract_ernie5_5_moe_own.zig").Set,
     pocket: *@import("contract_pocket.zig").Set,
     minimax: *@import("contract_minimax.zig").Set,
     inkling2: *@import("contract_inkling2.zig").Set,
@@ -73,6 +76,9 @@ pub const Sets = struct {
     qsa_cl: *@import("contract_qsa_select_cl.zig").Set,
     fitq: *@import("contract_fitq_run.zig").Set,
     qmmf_quarter: *@import("contract_qmmf_quarter.zig").Set,
+    exl3_mul1_k8: *@import("contract_exl3_mul1_k8.zig").Set,
+    exl3_mul1_rot: *@import("contract_exl3_mul1_rot.zig").Set,
+    exl3_mul1_prompt: *@import("contract_exl3_mul1_prompt.zig").Set,
 
     pub fn init(gpu: check.Gpu, s: cuda.Stream, controls: cuda.Module, a: std.mem.Allocator, list: *std.ArrayList(g.Kernel), affine4: *cuda.qlinear.Affine4Kernels, cap: u32) !Sets {
         const bf16_experts = try @import("contract_experts_bf16.zig").Set.init(gpu, s, a, list);
@@ -105,13 +111,19 @@ pub const Sets = struct {
         errdefer ernie5_5_dsp_tap.deinit();
         const ernie5_5_dsp_pick = try @import("contract_ernie5_5_dsp_pick.zig").Set.init(gpu, s, a, list);
         errdefer ernie5_5_dsp_pick.deinit();
+        const ernie5_5_hca_lists = try @import("contract_ernie5_5_hca_lists.zig").Set.init(gpu, s, a, list);
+        errdefer ernie5_5_hca_lists.deinit();
+        const ernie5_5_draw = try @import("contract_ernie5_5_draw.zig").Set.init(gpu, s, a, list);
+        errdefer ernie5_5_draw.deinit();
         const gigachat4_norm = try @import("contract_gigachat4_norm.zig").Set.init(gpu, s, a, list);
         errdefer gigachat4_norm.deinit();
+        const ernie5_5_moe_own = try @import("contract_ernie5_5_moe_own.zig").Set.init(gpu, s, a, list);
+        errdefer ernie5_5_moe_own.deinit();
         const pocket = try @import("contract_pocket.zig").Set.init(gpu, s, a, list);
         errdefer pocket.deinit();
         const minimax = try @import("contract_minimax.zig").Set.init(gpu, s, a, list);
         errdefer minimax.deinit();
-        const inkling2 = try @import("contract_inkling2.zig").Set.init(gpu, s, a, list);
+        const inkling2 = try @import("contract_inkling2.zig").Set.init(gpu, s, a, list, controls);
         errdefer inkling2.deinit();
         const moss = try @import("contract_moss_image.zig").Set.init(gpu, s, a, list);
         errdefer moss.deinit();
@@ -128,7 +140,7 @@ pub const Sets = struct {
         grouped.* = Grouped.init(gpu, s, affine4);
         errdefer grouped.deinit();
         try grouped.append(cap, a, list);
-        const flashnext = try @import("contract_flashnext_more.zig").Set.init(gpu, s, a, list);
+        const flashnext = try @import("contract_flashnext_more.zig").Set.init(gpu, s, a, list, controls);
         errdefer flashnext.deinit();
         const flashnext_dflash2 = try @import("contract_flashnext_dflash2.zig").Set.init(gpu, s, controls, a, list);
         errdefer flashnext_dflash2.deinit();
@@ -226,6 +238,19 @@ pub const Sets = struct {
             a,
             list,
         );
+        errdefer qmmf_quarter.deinit();
+        errdefer fitq.deinit();
+        const exl3_mul1_k8, const exl3_mul1_rot = try initPair(
+            @import("contract_exl3_mul1_k8.zig").Set,
+            @import("contract_exl3_mul1_rot.zig").Set,
+            gpu,
+            s,
+            a,
+            list,
+        );
+        errdefer exl3_mul1_rot.deinit();
+        errdefer exl3_mul1_k8.deinit();
+        const exl3_mul1_prompt = try @import("contract_exl3_mul1_prompt.zig").Set.init(gpu, s, a, list);
         return .{
             .gpa = gpu.gpa,
             .bf16_experts = bf16_experts,
@@ -242,7 +267,10 @@ pub const Sets = struct {
             .ernie5_5_moe = ernie5_5_moe,
             .ernie5_5_dsp_tap = ernie5_5_dsp_tap,
             .ernie5_5_dsp_pick = ernie5_5_dsp_pick,
+            .ernie5_5_hca_lists = ernie5_5_hca_lists,
+            .ernie5_5_draw = ernie5_5_draw,
             .gigachat4_norm = gigachat4_norm,
+            .ernie5_5_moe_own = ernie5_5_moe_own,
             .pocket = pocket,
             .minimax = minimax,
             .inkling2 = inkling2,
@@ -289,11 +317,17 @@ pub const Sets = struct {
             .qsa_cl = qsa_cl,
             .fitq = fitq,
             .qmmf_quarter = qmmf_quarter,
+            .exl3_mul1_k8 = exl3_mul1_k8,
+            .exl3_mul1_rot = exl3_mul1_rot,
+            .exl3_mul1_prompt = exl3_mul1_prompt,
             .flashnext_scale_idx = flashnext_scale_idx,
         };
     }
 
     pub fn deinit(sets: Sets) void {
+        sets.exl3_mul1_prompt.deinit();
+        sets.exl3_mul1_rot.deinit();
+        sets.exl3_mul1_k8.deinit();
         sets.qmmf_quarter.deinit();
         sets.fitq.deinit();
         sets.qsa_cl.deinit();
@@ -352,6 +386,9 @@ pub const Sets = struct {
         sets.ernie5_5_moe.deinit();
         sets.ernie5_5_dsp_tap.deinit();
         sets.ernie5_5_dsp_pick.deinit();
+        sets.ernie5_5_hca_lists.deinit();
+        sets.ernie5_5_moe_own.deinit();
+        sets.ernie5_5_draw.deinit();
         sets.ernie5_5_hca.deinit();
         sets.ernie5_5_mhc.deinit();
         sets.nvfp4_round.deinit();

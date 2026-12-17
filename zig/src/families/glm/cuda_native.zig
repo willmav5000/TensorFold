@@ -9,7 +9,6 @@ const glm_lanes = @import("cuda_lanes.zig");
 const ranks = @import("cuda_ranks.zig");
 const fw = @import("cuda_forward.zig");
 const config = @import("config.zig");
-const shard = @import("cuda_shard.zig");
 const dflash = @import("dflash.zig");
 const dflash_load = @import("dflash_load.zig");
 const pages_mod = @import("cuda_pages.zig");
@@ -27,12 +26,15 @@ pub const max_segments: u32 = 1;
 pub const prompt_rows: u32 = fw.prefill_rows;
 /// Chunk rows change prompt arithmetic: states keep and resume only where a cold pass cuts (cuda_prompt_cuts).
 pub const snap_grid: u32 = prompt_rows;
+pub const share_snapshot_tails = true;
 /// cuda_prompt_cuts cuts a cold pass at the request's chunk starts too, so the server may send its message starts.
 pub const request_starts = true;
 pub const request_starts_switch = "TF_GLM_REQUEST_STARTS";
 /// Starts closer than 256 tokens merge, as in the measured pair receipts (#2404); a 1-row minimum needs its own run.
 pub const request_min_chunk: u32 = 256;
 pub const request_starts_warm_quiet: u64 = 150 * std.time.ns_per_ms; // opted in: warm pass keeps next-turn cuts
+pub const warm_quiet: u64 = 150 * std.time.ns_per_ms; // one rank warms on its grid; ranks only opted in (cuda_snaps)
+pub const warm_usable = true; // a warm pass keeps only an end a resume can use
 /// TF_GLM_PROMPT_TAIL=1: a prompt that names no history keeps its last chunk start, as the KV pages' store does.
 pub const snap_tail = "TF_GLM_PROMPT_TAIL";
 /// `explain` words this family's open refusals too (where to set the rank and the id).
@@ -159,10 +161,7 @@ const place_mod = @import("cuda_native_place.zig");
 pub const Place = place_mod.Place;
 pub const weightShare = place_mod.weightShare;
 
-/// Slots for `context` plus a verify window, a multiple of 64 so the sparse pool keeps the AOT set.
-pub fn capacity(context: usize) usize {
-    return std.mem.alignForward(usize, context + fw.window_rows, 64);
-}
+pub const capacity = @import("cuda_native_limits.zig").capacity;
 
 /// A request's last verify window: the plan's window holds that many rows past the context, as `capacity` does.
 pub const window_rows: u32 = fw.window_rows;
@@ -274,7 +273,7 @@ fn openRank(a: StartArgs, set: ranks.Settings) !Loaded {
         try lib.check(lib.api.ncclGetUniqueId(&id), "ncclGetUniqueId"); // the root at NCCL_COMM_ID
         cuda.tp_watch.sendId(&id.internal);
     } else id.internal = try cuda.tp_watch.takeId(io); // rank 0's, over this rank's line
-    const comm = try cuda.startup_log.init(io, &lib, id, p.rank, p.world);
+    const comm = try cuda.startup_log.init(io, ctx.d, &lib, id, p.rank, p.world);
     own.group = .{ .lib = lib, .comm = comm, .rank = p.rank, .world = p.world };
     errdefer own.group.destroyComm(); // guarded: after an abort it destroys nothing
     cuda.p2p_report.beforePeers(&diag, .{ .lib = &own.group.lib, .comm = comm, .later = true });
@@ -414,20 +413,19 @@ fn finishRank(a: OpenArgs) !Loaded {
 /// The rounded pages for a committed prefix, including the head's possible verify window.
 pub fn snap_bytes(ptr: *anyopaque, at: u32) u64 {
     const e: *engine.Engine = @ptrCast(@alignCast(ptr));
-    return e.stateBytes(at);
+    return snapshots.residentBytes(e, at);
 }
 
 /// The first legal chunk mark, with the same page rounding and possible head window used by cache admission.
 pub fn snap_min_bytes(ptr: *anyopaque) u64 {
     return snap_bytes(ptr, snap_grid);
 }
-
+pub const snap_link = snapshots.link;
 /// Reserve every spare page inside the admitted cache budget before requests can enter either rank.
 pub fn snap_ready(ptr: *engine.Engine, budget: u64) !u64 {
     if (ptr.snap_setup) |s| try s.run(s.ptr, budget) else try ptr.prepareSnapshots(budget);
     return 0; // the store accounts both held and spare pages through its vtable
 }
-
 fn readySnapshots(ptr: *anyopaque, budget: u64) !void {
     const own: *Owned = @ptrCast(@alignCast(ptr));
     const x: follow.Leader = .{ .e = own.e, .link = &own.link }; // its steps wake the ranks asleep on their lines
@@ -450,6 +448,13 @@ pub fn snap_reuses(ptr: *anyopaque, at: u32) bool {
     return snap_spare(ptr) >= snap_bytes(ptr, at);
 }
 
+/// The radix entry owns these actual prefix pages even when its canonical path names different ones.
+pub fn snap_reclaimable(ptr: *anyopaque, saved: *anyopaque) bool {
+    const e: *engine.Engine = @ptrCast(@alignCast(ptr));
+    const k: *engine.Kept = @ptrCast(@alignCast(saved));
+    return @import("cuda_snapshot_refs.zig").reclaimable(e, k.id);
+}
+
 /// The prompt pass stands at `at` (a mark at a chunk start): copy the state there under a new id, with its cuts below.
 pub fn snap_save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {
     _ = owner;
@@ -458,6 +463,7 @@ pub fn snap_save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaq
     const k = try e.gpa.create(engine.Kept);
     errdefer e.gpa.destroy(k);
     k.* = .{ .id = try e.keepState(), .at = at, .below = @import("cuda_prompt_cuts.zig").below(e.cur.cuts.items, at) };
+    e.snaps.getPtr(k.id).?.owner = k;
     return k;
 }
 
@@ -466,7 +472,13 @@ pub fn snap_restore(ptr: *anyopaque, owner: ?*anyopaque, saved: *anyopaque) anye
     const e: *engine.Engine = @ptrCast(@alignCast(ptr));
     if (share_mod.of(e) == null) return error.RestoredInPromptPass;
     const o: *share_mod.Owner = @ptrCast(@alignCast(owner orelse return error.NoGlmOwner));
-    o.pending = @ptrCast(@alignCast(saved));
+    const k: *engine.Kept = @ptrCast(@alignCast(saved));
+    if (@import("cuda_snapshot_refs.zig").active(e)) {
+        if (!@import("cuda_prompt_cuts.zig").resumes(o.len, o.cuts, k.at, k.below)) return error.NonCanonicalResume;
+        try @import("cuda_snapshot_refs.zig").pin(e, k.id);
+        o.pin = k.id;
+    }
+    o.pending = k.*;
 }
 
 /// TF_KV_SHARE: the pool the shared store keeps prompts in, rank 0's pages (null: a window a stream).
@@ -536,7 +548,6 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.PoolTooSmall => "this request's prompt needs more KV pages than the whole pool holds, even with every other stream done: shorten the prompt or lower --context to give the pool more room",
         error.BadKvShare => "TF_KV_SHARE: give how many states the prompt store over the KV pages keeps, or 0 or unset for off",
         error.GlmKvShareMoved => "TF_GLM_KV_SHARE is now TF_KV_SHARE, the prompt store every family on the KV pool shares: set that instead",
-        error.GlmRequestStartsWithSharedKv => "TF_GLM_REQUEST_STARTS=1 cannot be used with TF_KV_SHARE above 0: unset request starts or disable shared KV",
         error.GlmRequestStartsWithLearnConversations => "TF_GLM_REQUEST_STARTS=1 cannot be used with --learn-conversations: unset request starts or serve without it",
         error.GlmShareNeedsPages => "TF_KV_SHARE keeps prompts as KV pool pages: set TF_KV_PAGES=on as well",
         error.GlmShareTooMany => std.fmt.comptimePrint("TF_KV_SHARE keeps at most {d} states: set {d} or fewer", .{ kv.most_snaps, kv.most_snaps }),
@@ -556,6 +567,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
 
 test {
     _ = place_mod;
+    _ = @import("cuda_native_limits.zig");
 }
 test "a checkpoint refused for its format, at the entry or by the loader, is explained" {
     for ([_]anyerror{ error.NotModelOpt, error.UnsupportedQuant, error.UnreadableFormat, error.UnreadableExl3 }) |e| try std.testing.expect(explain(null, e) != null);

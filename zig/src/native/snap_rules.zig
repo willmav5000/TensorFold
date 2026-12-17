@@ -6,8 +6,10 @@ const api = @import("engine_api");
 pub fn cacheRules(comptime F: type) api.prompt_cache.Rules {
     var rules: api.prompt_cache.Rules = .{ .lookahead = 1, .min_prompt = 0 };
     if (@hasDecl(F, "snap_lookahead")) rules.lookahead = F.snap_lookahead;
-    if (@hasDecl(F, "warm_quiet")) rules.warm = .waits;
-    if (@hasDecl(F, "warm_usable")) rules.warm_usable = F.warm_usable;
+    const own_warm = !@hasDecl(F, "request_starts_warm_quiet"); // else only its CUDA host store warms (cuda_snaps.zig)
+    if (own_warm and @hasDecl(F, "warm_quiet")) rules.warm = .waits;
+    if (own_warm and @hasDecl(F, "warm_usable")) rules.warm_usable = F.warm_usable;
+    if (own_warm and @hasDecl(F, "keep_reply") and F.keep_reply and @hasDecl(F, "any_endpoint_qualified") and F.any_endpoint_qualified) rules.any_endpoint = true;
     if (@hasDecl(F, "snap_fork")) rules.fork = F.snap_fork; // opt-in, a family at a time after its device check
     if (@hasDecl(F, "snap_tail")) rules.tail = if (@import("core").profile.lookup(F.snap_tail)) |v| std.mem.eql(u8, v, "1") else false;
     // A family whose pass keeps a state at any row keeps the request's proven message starts by default.
@@ -31,6 +33,7 @@ pub fn Snaps(comptime F: type, comptime image: ?*const api.prompt_cache.rows.Ima
             .save = F.snap_save,
             .restore = F.snap_restore,
             .drop = F.snap_drop,
+            .reclaimable = if (@hasDecl(F, "snap_reclaimable")) F.snap_reclaimable else null,
             .rows = image,
             .charged = if (@hasDecl(F, "snap_charged")) F.snap_charged else null,
             .spare = if (@hasDecl(F, "snap_spare")) F.snap_spare else null,
@@ -38,4 +41,24 @@ pub fn Snaps(comptime F: type, comptime image: ?*const api.prompt_cache.rows.Ima
             .reuses = if (@hasDecl(F, "snap_reuses")) F.snap_reuses else null,
         };
     };
+}
+
+// A chunk-invariant family's rows do not depend on where a pass cuts, so it keeps message starts by default.
+pub fn snapInvariant(comptime F: type) bool {
+    return @hasDecl(F, "snap_cut_invariant") and F.snap_cut_invariant;
+}
+
+/// Request-start spacing: invariant families use their grid; other families retain their opt-in switch.
+pub fn requestStep(comptime F: type) u32 {
+    if (snapInvariant(F)) return if (@hasDecl(F, "snap_grid")) F.snap_grid else F.prompt_rows;
+    if (!@hasDecl(F, "request_starts_switch")) return 0; // each family names its own opt-in, so it turns on alone
+    return requestStepFor(F, @import("profile").lookup(F.request_starts_switch));
+}
+
+/// Only exact 1 turns message starts on; the family's `request_starts_default_on` cannot.
+pub fn requestStepFor(comptime F: type, value: ?[]const u8) u32 {
+    if (value) |v| {
+        if (!std.mem.eql(u8, v, "1")) return 0;
+    } else if (!@hasDecl(F, "request_starts_default_on") or !F.request_starts_default_on) return 0;
+    return if (@hasDecl(F, "request_starts") and F.request_starts) F.snap_grid else 0;
 }

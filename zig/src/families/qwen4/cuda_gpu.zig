@@ -12,6 +12,7 @@ pub fn Gpu(comptime C: type) type {
     const Exlr8 = if (@hasDecl(C, "exlr8")) @import("cuda_exlr8.zig").Experts(C) else void;
     const Exl3 = if (@hasDecl(C, "exl3_experts")) @import("cuda_exl3.zig").Weights(C) else void;
     const SafetensorsMoe = if (@hasDecl(C, "experts") and @hasDecl(C, "grouped") and @hasDecl(C, "modelopt")) @import("cuda_safetensors_experts.zig").Experts(C) else void;
+    const Norms = if (@hasDecl(C, "norms")) C.norms.Norms else void;
     const Projection = core.weight_only_cuda_adapter(core.weight_only, C);
     const Activation = core.hc_activation_cuda_adapter(core.hc_activation, C);
     const Pointwise = core.hc_pointwise_cuda_adapter(core.hc_pointwise, C);
@@ -27,6 +28,8 @@ pub fn Gpu(comptime C: type) type {
         /// The ANE prompt share exists only on the Metal backend.
         pub const has_ane = false;
         pub const Images = struct { projection: []const u8, hc_scalar: []const u8, hc: []const u8, gdn: []const u8, attention: []const u8, batch: []const u8, ple: []const u8 };
+        verifier_plan: @import("verifier_plan.zig").Plan = .{},
+        ple_history: @import("ple_prefill.zig").History = .{},
         experts: ?Routed = null,
         tfp6: ?Tfp6 = null,
         exlr8: ?Exlr8 = null,
@@ -39,17 +42,26 @@ pub fn Gpu(comptime C: type) type {
         activation: ?Activation.Kernels = null,
         pointwise: ?Pointwise.Kernels = null,
         hc: ?Hc = null,
+        norms: ?Norms = null,
         hcn_k256: ?C.Function = null,
         hcn_downact: ?C.Function = null,
+        copy_cols: ?C.Function = null,
+        last_state_only: bool = false,
+        gdn_save: ?C.Function = null,
         gdn: ?Gdn = null,
         attention: ?Attention = null,
         lexical: ?Ple = null,
-        /// TF_PLE_READAHEAD: advise the pages of a window's PLE rows before reading them (0 turns it off; default on).
+        /// TF_PLE_READAHEAD: advise PLE row pages before reading them (0 turns it off; default on).
         ple_readahead: bool = true,
+        /// TF_QWEN4_PLE_HOST_MIB: the cap on mapped PLE table pages row reads keep resident (null: unbounded).
+        ple_bound: ?*@import("ple_bound.zig").Bound = null,
         rope: ?C.DeviceBuffer = null,
         trace: ?@import("node_trace.zig").Sink(B) = null,
         profile: ?@import("profile.zig").Profile = null,
         marks: ?[2]C.Event = null, // TF_QWEN4_PROFILE's part start and end on the inference stream
+        pub fn supportsLastStateOnly(g: *const Self) bool {
+            return SafetensorsMoe != void and g.safetensors_moe != null;
+        }
         pub fn load(a: std.mem.Allocator, b: *B, c: *const cfg.Config, p: *cfg.Problem, images: Images, rounding: core.hc_pointwise.Rounding) !Self {
             try b.enter();
             if (b.stream.d != b.driver) return error.Qwen4DeviceContext;
@@ -58,6 +70,9 @@ pub fn Gpu(comptime C: type) type {
             errdefer out.drop();
             out.projection = try Projection.Kernels.load(b.driver, images.projection, false);
             out.activation = try Activation.Kernels.load(b.driver, images.hc_scalar, false);
+            if (out.activation.?.module.function("tf_qwen4_gdn_save_conv") catch null) |f| {
+                if ((f.attribute(.max_threads_per_block) catch 0) >= 1024) out.gdn_save = f;
+            }
             if (c.hidden == 2048 and c.streams == 4 and c.lowrank == 256) {
                 out.hcn_k256 = out.projection.?.module.function("tf_qwen4_hcn_upmix_k256") catch null;
                 out.hcn_downact = out.activation.?.module.function("tf_qwen4_hcn_downact_k256") catch null;
@@ -74,6 +89,7 @@ pub fn Gpu(comptime C: type) type {
             if (linear) out.gdn = try Gdn.load(b.driver, images.gdn);
             if (sparse) {
                 out.attention = try Attention.load(b.driver, images.attention, images.batch);
+                out.copy_cols = out.attention.?.batch.function("fn_copy_cols") catch null;
                 const table = try a.alloc(f32, 3 + c.rotary / 2);
                 defer a.free(table);
                 try @import("rotary_table.zig").fill(c.theta, c.rotary, table);
@@ -82,6 +98,9 @@ pub fn Gpu(comptime C: type) type {
             }
             if (c.ple_count > 0) out.lexical = try Ple.load(b.driver, images.ple, c);
             return out;
+        }
+        pub fn tfq5ScratchBytes(c: *const cfg.Config, rows: usize) !usize {
+            return Routed.scratchBytes(c, rows);
         }
         pub fn loadExperts(g: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, rows: usize, p: *cfg.Problem) !void {
             if (Routed == void) return error.Qwen4RoutedLayer;
@@ -139,11 +158,13 @@ pub fn Gpu(comptime C: type) type {
             try g.experts.?.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
         }
         fn drop(g: *Self) void {
+            g.backend.checkHealthy() catch @panic("CUDA completion unproved; owner retained");
             if (Exlr8 != void) if (g.exlr8) |*e| e.deinit();
             if (Routed != void) if (g.experts) |*e| e.deinit();
             if (Tfp6 != void) if (g.tfp6) |*e| e.deinit();
             if (SafetensorsMoe != void) if (g.safetensors_moe) |*e| e.deinit();
             if (Exl3 != void) if (g.exl3) |*e| e.deinit();
+            if (Norms != void) if (g.norms) |*n| n.unload();
             inline for (.{ "lexical", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.module.unload();
             if (g.attention) |*k| {
                 k.batch.unload();
@@ -151,6 +172,7 @@ pub fn Gpu(comptime C: type) type {
             }
             if (g.rope) |b| g.backend.release(b);
             if (g.marks) |*m| for (m) |*e| e.deinit();
+            if (g.ple_bound) |bound| bound.destroy();
             g.* = undefined;
         }
         pub fn close(g: *Self) !void {
@@ -192,6 +214,23 @@ pub fn Gpu(comptime C: type) type {
         }
         fn raw(comptime V: type, b: *const C.DeviceBuffer) V {
             return .{ .buffer = b, .len = b.len };
+        }
+        /// Group two compatible EXL3 projections. A refusal queues no work.
+        pub fn pairedExperts(g: *Self, arena: *Scratch, layer: usize, l: *const Model.Layer, x: Tensor, logits: Tensor) !?Tensor {
+            try g.backend.checkHealthy();
+            if (Exl3 == void or g.trace != null or g.profile != null) return null;
+            const e = if (g.exl3) |*v| v else return null;
+            if (e.lane == null or x.rows == 0 or x.rows > 16) return null;
+            const dense = l.dense orelse return null;
+            const router = l.shared_router orelse return null;
+            return e.parallel(g, arena, layer, dense, router, x, logits);
+        }
+        pub fn projectPair(g: *Self, a: Model.Matrix, b: Model.Matrix, x: Tensor, ya: Tensor, yb: Tensor) !bool {
+            if (Exl3 == void) return false;
+            if (a.exl3_halves == 0 or b.exl3_halves == 0 or x.rows > 16) return false;
+            if (ya.rows != x.rows or yb.rows != x.rows or ya.width != a.params.n or yb.width != b.params.n) return false;
+            const exl3 = if (g.exl3) |*v| v else return false;
+            return exl3.projectPair(g.backend.stream, a, b, x, ya, yb);
         }
         pub fn project(g: *Self, w: Model.Matrix, x: Tensor, y: Tensor) !void {
             var p = w.params;
@@ -254,23 +293,78 @@ pub fn Gpu(comptime C: type) type {
             const ov: Projection.View = .{ .buffer = &ob, .offset = out_offset, .len = out_bytes };
             try g.projection.?.encodeArgmax(g.backend.stream, p, xv, wv, try view(Projection.View, &parts), ov);
         }
+        pub fn copyCols(g: *Self, out: Tensor, col: usize, y: Tensor) !void {
+            if (y.rows > 1 and y.kind == .bf16 and out.kind == .bf16) if (g.copy_cols) |f| {
+                var args: C.Args = .{};
+                args.add(try y.buffer.at(y.offset));
+                args.add(@as(c_longlong, @intCast(y.width)));
+                args.add(try out.buffer.at(out.offset + col * 2));
+                args.add(@as(c_longlong, @intCast(out.width)));
+                args.add(@as(c_int, @intCast(y.width)));
+                return C.launch.launch(f, .{ .grid = .{ .x = @intCast((y.width + 255) / 256), .y = @intCast(y.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+            };
+            for (0..y.rows) |r| try g.backend.copy(out.buffer, out.offset + (r * out.width + col) * 2, y.buffer, y.offset + r * y.width * 2, y.width * 2);
+        }
         pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
             if (!n.prepared) return error.Qwen4NormNotPrepared;
-            const p: @import("hc_layout.zig").Call = .{ .rows = x.rows, .eps = eps };
-            try g.hc.?.encode(g.backend.stream, .sum, p, &.{ try view(Hc.View, &x), try view(Hc.View, &sums) });
-            try g.hc.?.encode(g.backend.stream, .norm, p, &.{ try view(Hc.View, &x), try view(Hc.View, &sums), raw(Hc.View, &n.buffer), try view(Hc.View, &y) });
+            var from: usize = 0;
+            while (from < x.rows) : (from += 128) {
+                const chunk = @min(@as(usize, 128), x.rows - from);
+                const xs = try x.subRows(from, chunk);
+                const ss = try sums.subRows(from, chunk);
+                const ys = try y.subRows(from, chunk);
+                const p: @import("hc_layout.zig").Call = .{ .rows = chunk, .eps = eps };
+                try g.hc.?.encode(g.backend.stream, .sum, p, &.{ try view(Hc.View, &xs), try view(Hc.View, &ss) });
+                try g.hc.?.encode(g.backend.stream, .norm, p, &.{ try view(Hc.View, &xs), try view(Hc.View, &ss), raw(Hc.View, &n.buffer), try view(Hc.View, &ys) });
+            }
+        }
+        pub fn rmsNorm(g: *Self, n: Model.Norm, x: Tensor, y: Tensor, eps: f32) !void {
+            if (Norms == void) return error.Qwen4NormNotPrepared;
+            if (!n.prepared) return error.Qwen4NormNotPrepared;
+            if (x.kind != .bf16 or y.kind != .bf16 or x.rows != y.rows or x.width != y.width) return error.Qwen4HcGeometry;
+            if (g.norms == null) g.norms = try Norms.load(g.backend.driver);
+            try g.norms.?.rms(g.backend.stream, try x.buffer.at(x.offset), .bf16, n.buffer.ptr, try y.buffer.at(y.offset), .bf16, x.rows, x.width, eps);
         }
         pub fn hcActivation(g: *Self, x: Tensor, y: Tensor, streams: usize, injection: bool) !void {
-            try g.activation.?.encode(g.backend.stream, .{ .rows = @intCast(x.rows), .cols = @intCast(x.width), .streams = @intCast(streams), .injection = @intFromBool(injection) }, try view(Activation.View, &x), try view(Activation.View, &y));
+            var from: usize = 0;
+            while (from < x.rows) : (from += 128) {
+                const chunk = @min(@as(usize, 128), x.rows - from);
+                const xs = try x.subRows(from, chunk);
+                const ys = try y.subRows(from, chunk);
+                try g.activation.?.encode(g.backend.stream, .{ .rows = @intCast(chunk), .cols = @intCast(x.width), .streams = @intCast(streams), .injection = @intFromBool(injection) }, try view(Activation.View, &xs), try view(Activation.View, &ys));
+            }
         }
         pub fn hcMix(g: *Self, up: Tensor, x: Tensor, y: Tensor, sums: Tensor) !void {
-            try g.hc.?.encode(g.backend.stream, .mix, .{ .rows = x.rows }, &.{ try view(Hc.View, &up), try view(Hc.View, &x), try view(Hc.View, &y), try view(Hc.View, &sums) });
+            var from: usize = 0;
+            while (from < x.rows) : (from += 128) {
+                const chunk = @min(@as(usize, 128), x.rows - from);
+                const us = try up.subRows(from, chunk);
+                const xs = try x.subRows(from, chunk);
+                const ys = try y.subRows(from, chunk);
+                const ss = try sums.subRows(from, chunk);
+                try g.hc.?.encode(g.backend.stream, .mix, .{ .rows = chunk }, &.{ try view(Hc.View, &us), try view(Hc.View, &xs), try view(Hc.View, &ys), try view(Hc.View, &ss) });
+            }
         }
         pub fn writeback(g: *Self, x: Tensor, branch: Tensor, injection: Tensor, y: Tensor) !void {
-            try g.pointwise.?.encode(g.backend.stream, .{ .rows = @intCast(x.rows), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .op = .branch, .round_mid = g.rounding }, .{ try view(Pointwise.View, &x), try view(Pointwise.View, &branch), try view(Pointwise.View, &injection), try view(Pointwise.View, &y) });
+            var from: usize = 0;
+            while (from < x.rows) : (from += 128) {
+                const chunk = @min(@as(usize, 128), x.rows - from);
+                const xs = try x.subRows(from, chunk);
+                const bs = try branch.subRows(from, chunk);
+                const is = try injection.subRows(from, chunk);
+                const ys = try y.subRows(from, chunk);
+                try g.pointwise.?.encode(g.backend.stream, .{ .rows = @intCast(chunk), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .op = .branch, .round_mid = g.rounding }, .{ try view(Pointwise.View, &xs), try view(Pointwise.View, &bs), try view(Pointwise.View, &is), try view(Pointwise.View, &ys) });
+            }
         }
         pub fn swiglu(g: *Self, gate: Tensor, up: Tensor, y: Tensor) !void {
-            try g.hc.?.encode(g.backend.stream, .act, .{ .rows = gate.rows, .width = gate.width }, &.{ try view(Hc.View, &gate), try view(Hc.View, &up), try view(Hc.View, &y) });
+            var from: usize = 0;
+            while (from < gate.rows) : (from += 128) {
+                const chunk = @min(@as(usize, 128), gate.rows - from);
+                const gs = try gate.subRows(from, chunk);
+                const us = try up.subRows(from, chunk);
+                const ys = try y.subRows(from, chunk);
+                try g.hc.?.encode(g.backend.stream, .act, .{ .rows = chunk, .width = gate.width }, &.{ try view(Hc.View, &gs), try view(Hc.View, &us), try view(Hc.View, &ys) });
+            }
         }
         fn range(g: *Self, b: C.DeviceBuffer, offset: usize, len: usize) !core.weight_only.Range {
             if (b.d != g.backend.driver) return error.Qwen4DeviceContext;
@@ -283,18 +377,43 @@ pub fn Gpu(comptime C: type) type {
             const buffer = if (@TypeOf(v.buffer) == C.DeviceBuffer) v.buffer else v.buffer.*;
             try sink.view(try @import("node_trace.zig").label(&key, layer, scope, node), .{ .buffer = buffer, .offset = v.offset }, rows, width, element, first);
         }
+        /// Fall back to saveConvCols/queued copies for older images, unaligned spans or overlapping state.
+        fn saveConv(g: *Self, p: @import("cuda_gdn.zig").Params, dest: anytype, projection: anytype, prior: anytype) !void {
+            const gdn = @import("cuda_gdn.zig");
+            const f = g.gdn_save orelse return gdn.saveConvCols(C, g.copy_cols, g.backend, p, dest, projection, prior);
+            const z = try gdn.sizes(p);
+            const bytes = try gdn.extent(p, z.conv_state);
+            if (dest.len < bytes or projection.len < z.projection or prior.len < z.conv_state) return error.Qwen4GdnBuffer;
+            const d = try g.range(dest.buffer, dest.offset, bytes);
+            const x = try g.range(projection.buffer, projection.offset, z.projection);
+            const c = try g.range(prior.buffer, prior.offset, z.conv_state);
+            const plan = gdn.savePlan(p, z, d, x, c) orelse return gdn.saveConvCols(C, g.copy_cols, g.backend, p, dest, projection, prior);
+            var args: C.Args = .{};
+            args.add(@as(u64, @intCast(d.address)));
+            args.add(@as(u64, @intCast(x.address)));
+            args.add(@as(u64, @intCast(c.address)));
+            args.add(plan.stride);
+            args.add(plan.input_stride);
+            args.add(plan.width);
+            try C.launch.launch(f, .{ .grid = .{ .x = @intCast(p.rows) }, .block = .{ .x = 1024 } }, g.backend.stream, &args);
+        }
         pub fn delta(g: *Self, w: Model.Linear, state: anytype, layer: usize, x: Tensor, y: Tensor, sums: Tensor) !void {
             const l = state.layout.layers[layer];
             const cs = try state.current(l.conv);
             const input = try state.current(l.recurrent);
             const out = try state.rowSpan(l.recurrent);
-            const p: @import("cuda_gdn.zig").Params = .{ .rows = x.rows, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .row_stride = state.layout.state_bytes, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16) };
-            try g.gdn.?.encode(g.backend.stream, p, .{
+            const last_only = g.last_state_only and x.rows > 1;
+            const p: @import("cuda_gdn.zig").Params = .{ .rows = x.rows, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .row_stride = if (last_only) 0 else state.layout.state_bytes, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16) };
+            try g.gdn.?.encodeLastOnly(g.backend.stream, p, .{
                 try g.range(x.buffer, x.offset, try x.bytes()),          try g.range(cs.buffer, cs.offset, cs.len),    try g.range(w.conv, 0, w.conv.len),               try g.range(input.buffer, input.offset, input.len),
                 try g.range(w.alog, 0, w.alog.len),                      try g.range(w.dt, 0, w.dt.len),               try g.range(w.norm.buffer, 0, w.norm.buffer.len), try g.range(y.buffer, y.offset, try y.bytes()),
                 try g.range(sums.buffer, sums.offset, try sums.bytes()), try g.range(out.buffer, out.offset, out.len),
-            });
-            try @import("cuda_gdn.zig").saveConv(g.backend, p, try state.rowSpan(l.conv), .{ .buffer = x.buffer, .offset = x.offset, .len = try x.bytes() }, cs);
+            }, last_only);
+            if (last_only) {
+                try @import("cuda_gdn.zig").saveConvMode(g.backend, p, try state.rowSpan(l.conv), .{ .buffer = x.buffer, .offset = x.offset, .len = try x.bytes() }, cs, last_only);
+            } else {
+                try g.saveConv(p, try state.rowSpan(l.conv), .{ .buffer = x.buffer, .offset = x.offset, .len = try x.bytes() }, cs);
+            }
             if (g.trace != null) for (0..x.rows) |r| {
                 const conv = try state.row(r, l.conv);
                 const recurrent = try state.row(r, l.recurrent);
@@ -308,17 +427,18 @@ pub fn Gpu(comptime C: type) type {
         pub fn indexed(g: *Self, scratch: *Scratch, w: Model.Indexed, state: anytype, layer: usize, x: Tensor, y: Tensor) !void {
             var problem: cfg.Problem = .{};
             const geometry = try @import("cuda_attention.zig").Geometry.of(g.c, &problem);
-            const p: @import("cuda_attention.zig").Call = .{ .rows = x.rows, .start = state.base_pos, .capacity = state.layout.capacity, .eps = g.c.eps, .gate = false };
+            const p: @import("cuda_attention.zig").Call = .{ .rows = x.rows, .start = state.base_pos, .capacity = state.layout.capacity, .eps = g.c.eps, .gate = false, .phase_scratch = true, .retain_scratch = g.trace != null };
             const z = try @import("cuda_attention.zig").sizes(geometry, p);
             const l = state.layout.layers[layer];
             const mark = scratch.used;
             defer scratch.rewind(mark) catch unreachable;
             var buffers: [23]C.DeviceBuffer = undefined;
             var views: [23]Attention.View = undefined;
-            for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 }) |i| {
-                const span = try scratch.take(1, (z.bytes[i] + 3) / 4, .f32);
-                buffers[i] = span.buffer;
-                views[i] = .{ .buffer = &buffers[i], .offset = span.offset, .len = try span.bytes() };
+            const layout = try @import("cuda_scratch.zig").layout(z, p);
+            const workspace = try scratch.take(1, (try std.math.add(usize, layout.stats.peak, 3)) / 4, .f32);
+            for (@import("cuda_scratch.zig").transient, layout.offsets, layout.requests) |i, offset, request| {
+                buffers[i] = workspace.buffer;
+                views[i] = .{ .buffer = &buffers[i], .offset = workspace.offset + offset, .len = request.bytes };
             }
             buffers[0] = x.buffer;
             views[0] = try view(Attention.View, &x);
@@ -363,12 +483,24 @@ pub fn Gpu(comptime C: type) type {
                 try g.note(layer, "self_attn", "parts_denominator", views[19], x.rows, g.c.heads * z.chunks, .f32, 0);
                 try g.note(layer, "self_attn", "attention", views[20], x.rows, y.width, .bf16, 0);
             }
-            try g.pointwise.?.encode(g.backend.stream, .{ .rows = @intCast(x.rows), .hidden = @intCast(y.width), .streams = 1, .op = .output_gate, .round_mid = g.rounding, .gate_stride = @intCast(x.width), .gate_dim = 256 }, .{ .{ .buffer = views[20].buffer, .offset = views[20].offset, .len = views[20].len }, try view(Pointwise.View, &x), raw(Pointwise.View, &w.qn.buffer), try view(Pointwise.View, &y) });
+            const attn_out: Tensor = .{ .buffer = views[20].buffer.*, .offset = views[20].offset, .rows = x.rows, .width = y.width, .kind = .bf16 };
+            var from: usize = 0;
+            while (from < x.rows) : (from += 128) {
+                const chunk = @min(@as(usize, 128), x.rows - from);
+                const ao = try attn_out.subRows(from, chunk);
+                const xs = try x.subRows(from, chunk);
+                const ys = try y.subRows(from, chunk);
+                try g.pointwise.?.encode(g.backend.stream, .{ .rows = @intCast(chunk), .hidden = @intCast(y.width), .streams = 1, .op = .output_gate, .round_mid = g.rounding, .gate_stride = @intCast(x.width), .gate_dim = 256 }, .{ try view(Pointwise.View, &ao), try view(Pointwise.View, &xs), raw(Pointwise.View, &w.qn.buffer), try view(Pointwise.View, &ys) });
+            }
+        }
+        pub fn stagePle(g: *Self, a: std.mem.Allocator, weights: anytype, w: Model.Ple, tokens: []const u32, embedding: Tensor, offset: usize, problem: *cfg.Problem) !void {
+            return @import("cuda_ple_rows.zig").stage(C, g, a, weights, w, tokens, embedding, offset, problem);
         }
         pub fn ple(g: *Self, scratch: *Scratch, w: Model.Ple, state: anytype, layer: usize, projections: Tensor, h: Tensor, gated: Tensor, normed: Tensor, cin: Tensor) !void {
             const l = state.layout.layers[layer];
             const tail = try state.current(l.ple);
             const kept = try state.rowSpan(l.ple);
+            const last_only = g.last_state_only and h.rows > 1;
             const sums = try scratch.take(h.rows, g.c.streams, .f32);
             const buffers = [_]C.DeviceBuffer{ projections.buffer, h.buffer, w.key_norm.buffer, w.query_norm.buffer, w.conv_norm.buffer, gated.buffer, normed.buffer, sums.buffer, w.conv, tail.buffer, cin.buffer, kept.buffer };
             var views: [12]Ple.View = undefined;
@@ -381,7 +513,7 @@ pub fn Gpu(comptime C: type) type {
             views[10] = try view(Ple.View, &cin);
             views[9] = .{ .buffer = &buffers[9], .offset = tail.offset, .len = tail.len };
             views[11] = .{ .buffer = &buffers[11], .offset = kept.offset, .len = kept.len };
-            try g.lexical.?.encode(g.backend, h.rows, views, state.layout.state_bytes);
+            try g.lexical.?.encodeLastOnly(g.backend, h.rows, views, if (last_only) 0 else state.layout.state_bytes, last_only);
         }
     };
 }

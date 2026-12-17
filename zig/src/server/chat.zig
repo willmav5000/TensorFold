@@ -72,8 +72,10 @@ pub const Input = struct {
     eos: ?[]const u32 = null,
     /// The client's own name for the grammar field (text.format, output_config.format); null on chat and completions.
     format: ?[]const u8 = null,
-    /// The encoded image bytes the request may send; chat's limits unless a route (OCR) sets its own.
-    image_bytes: images.ByteLimits = .{},
+    /// Route-specific encoded image byte override (OCR); null uses the server's configured vision limits.
+    image_bytes: ?images.ByteLimits = null,
+    /// Route-specific decoded image limit override (OCR); null uses the server's configured vision limits.
+    image_picture: ?@import("core").picture.Limits = null,
     /// With a known window, the reply may fill all the room the prompt leaves; max_tokens otherwise.
     fill_room: bool = false,
     /// ``"execution_witness": true``: the reply binds the witness, its prompt, resolved request and tokens.
@@ -92,6 +94,7 @@ pub const Input = struct {
 /// A streamed piece: content text (a string) or a delta object (reasoning or tool calls).
 pub const Sink = struct {
     ctx: *anyopaque,
+    stream_event: ?*const fn (*anyopaque, @import("core").stream_tool.StreamEvent) error{Closed}!void = null,
     call: *const fn (ctx: *anyopaque, delta: Value) error{Closed}!void,
     /// Called only after admission, with cancellation and mailbox draining already guarded.
     begin: ?*const fn (ctx: *anyopaque, prompt_len: usize) error{Closed}!void = null,
@@ -108,6 +111,8 @@ pub const Reply = struct {
     stop_sequence: ?[]const u8,
     reasoning: ?[]const u8,
     tool_calls_streamed: bool,
+    incremental_tools: bool = false,
+    incremental_complete: u32 = 0,
     native_tool_format: bool = false,
     native_calls: ?[]Value = null,
     native_cut_calls: bool = false, // a native parser's calls were cut by the token cap: finish_reason stays length
@@ -119,6 +124,8 @@ pub const Reply = struct {
     reasoning_tokens: usize,
     runtime: Value,
     speculative: Value,
+    /// Prepared Turn-1 prefix bound to its input for barrier-verified EOS suffix reuse.
+    warm_prefix: @import("warm.zig").Prefix = .{},
     /// The template switches the prompt was rendered with (the next turn's prefill renders with them too).
     thinking: bool = false,
     effort: ?[]const u8 = null,
@@ -245,6 +252,56 @@ test "Server recovery: token staging allocation failure ends the loop without co
     }
 }
 
+test "Server keepalive: chunks that are always waiting still let a silent stream beat, and a fresh write keeps it quiet" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const srv = try gpa.create(Server);
+    defer gpa.destroy(srv);
+    srv.io = std.testing.io;
+    // a reply whose text shows nothing yet (a long hidden think): every pass finds a chunk, none writes a byte
+    for ([_]i96{ 10 * std.time.ns_per_s, 0 }) |silent| {
+        var m: Mailbox = .{ .io = std.testing.io, .gpa = gpa, .finished = true };
+        defer m.deinit();
+        for (0..8) |i| {
+            try m.tokens.append(gpa, ' ');
+            try m.chunks.append(gpa, i + 1);
+        }
+        m.unread.store(8, .monotonic);
+        var g: Generation = undefined;
+        g.srv = srv;
+        g.a = arena.allocator();
+        g.box = &m;
+        g.chunk_index = 0;
+        g.consumed = 0;
+        g.lp = null;
+        g.return_progress = false;
+        g.asked = null;
+        g.deadline_ns = null;
+        g.engine_done = false;
+        g.reason = "stop"; // the chunks are only drained: the gate is what this checks
+        g.wrote_ns = clock.nowNs(std.testing.io) - silent;
+        const Gone = struct {
+            beats: *u32,
+            pub fn check(_: @This()) bool {
+                return false;
+            }
+            pub fn beat(s: @This(), silent_ns: i96) error{Closed}!bool {
+                if (silent_ns < std.time.ns_per_s) return false;
+                s.beats.* += 1;
+                return true;
+            }
+        };
+        var beats: u32 = 0;
+        try g.loop(Gone{ .beats = &beats });
+        try std.testing.expect(g.engine_done);
+        try std.testing.expectEqual(@as(usize, 8), g.consumed);
+        try std.testing.expectEqual(@as(u32, 0), m.unread.load(.monotonic));
+        // one keepalive once silent for the period, then the beat's own write restarts the count
+        try std.testing.expectEqual(@as(u32, if (silent > 0) 1 else 0), beats);
+    }
+}
+
 /// A request rendered and checked but not submitted; it holds the preparing count until generate or release.
 pub const Prepared = struct {
     input: Input,
@@ -261,6 +318,7 @@ pub const Prepared = struct {
     preparing: bool,
     frames: []const ?api.Size = &.{}, // each image part's tower input size, in part order (prompt.Rendered.frames)
     deadline_ns: ?i96 = null, // "deadline_s": the server ends the reply there itself (finish_reason "deadline")
+    warm_prefix: @import("warm.zig").Prefix = .{},
 };
 
 /// Render ``input`` and run every check that can refuse it, before anything reaches the client or the engine.
@@ -299,7 +357,8 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
     cx.clear_thinking = fields_mod.flag(f, "clear_thinking");
     cx.template_fields = f;
     try srv.admitToolChoice(cx, f, input.tools.len > 0); // before the prompt renders: nothing to undo
-    const rendered = try prompt_mod.prepare(srv, cx, input, thinking, effort);
+    var warm_cap: prompt_mod.WarmCapture = .{};
+    const rendered = try prompt_mod.prepareWithCapture(srv, cx, input, thinking, effort, if (srv.info.warm_turns and input.prompt == null and !input.prefill) &warm_cap else null);
     try @import("prompt_budget.zig").ids(cx, rendered.ids.len);
     if (gone.check()) return error.Cancelled;
     if (rendered.ids.len == 0) return cx.refuse("rendered prompt is empty");
@@ -311,7 +370,8 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
         if (!srv.config.clamp_max_tokens and input.max_tokens != null and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room });
         limit = if (input.fill_room) room else @min(limit, room);
     }
-    const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, cx, input.messages, input.tools, rendered.ids, thinking, effort);
+    const sys_prefix: prompt_mod.SystemPrefix = if (input.prompt != null) .{} else prompt_mod.systemPrefixRawLen(srv, cx, input.messages, input.tools, rendered.ids, thinking, effort);
+    const system_len: usize = sys_prefix.len;
     var shared: std.ArrayList(u32) = .empty;
     if (system_len > 0) for ([_]i64{ @as(i64, @intCast(system_len)) - 2048, @as(i64, @intCast(system_len)) - 512, @intCast(system_len) }) |cut| {
         if (cut >= 512) try shared.append(a, @intCast(cut));
@@ -324,6 +384,8 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
     if (sampling) |*s| s.seed = @import("choices.zig").seedOf(s.seed, input.choice); // choice 0: the seed as is
     const draft_field = f.get("draft");
     const drafts = srv.config.use_drafts and !(draft_field != null and draft_field.? == .bool and !draft_field.?.bool);
+    // checked whether or not this request drafts, so a malformed list is refused the same way either way
+    const draft_ids = try @import("replay_tokens.zig").parse(cx, f, @intCast(srv.text.vocabSize()));
     var request: api.Request = .{
         .prompt = rendered.ids,
         .max_tokens = @intCast(@min(limit, std.math.maxInt(u32))),
@@ -331,6 +393,7 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
         .penalties = try srv.resolvePenalties(cx, f, instruct),
         .eos = if (stops_opt.ignore_eos) &.{} else input.eos orelse srv.eos,
         .drafts = drafts,
+        .draft_token_ids = if (drafts) draft_ids else &.{},
         .background = background,
         .history_len = @intCast(rendered.history_len),
         .rewind_len = @intCast(rendered.rewind_len),
@@ -402,7 +465,9 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
     } else null;
     if (input.trace) |trace| trace.prepared(&request, thinking, effort);
     if (pending) |*p| try workspace.commit(cx, p, gone);
-    return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .reasoning = reasoning, .effort = effort, .sampled = sampling != null, .drafts = drafts, .token_ids = fields_mod.flag(f, "return_token_ids") orelse false, .stops = stops_opt, .preparing = preparing, .frames = rendered.frames, .deadline_ns = deadline };
+    const has_media = rendered.images.len > 0 or rendered.audios.len > 0;
+    const wp = @import("warm.zig").Prefix.bind(input, thinking, effort, cx, rendered.ids, warm_cap, sys_prefix, rendered.rewind_len, has_media, srv.info.prompt_cache);
+    return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .reasoning = reasoning, .effort = effort, .sampled = sampling != null, .drafts = drafts, .token_ids = fields_mod.flag(f, "return_token_ids") orelse false, .stops = stops_opt, .preparing = preparing, .frames = rendered.frames, .deadline_ns = deadline, .warm_prefix = wp };
 }
 
 /// Submit a prepared request and collect its reply; ``sink`` hears the stream (null: not streamed).
@@ -431,8 +496,6 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
     if (gone.check()) return error.Cancelled;
     if (!srv.info.capability(.text_generation)) return cx.refuse("this model does not support text generation");
     if (srv.info.capability(.decides)) return cx.refuse("this model makes decisions and does not write text: use POST /v1/systemone");
-    var stop_hook: StopHook = .{ .srv = srv, .stops = .{ .strings = stops_opt.strings } };
-    if (stops_opt.strings.len > 0) request.stop = .{ .ctx = &stop_hook, .check = StopHook.check };
     if (request.drafts) request.copy_codec = copy_codec.of(&srv.text);
     request.return_progress = request.return_progress and sink != null and sink.?.progress != null; // a stream that shows it
     var box: Mailbox = .{ .io = io, .gpa = srv.gpa };
@@ -441,7 +504,22 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
     const id = srv.next_id.fetchAdd(1, .monotonic);
     if (srv.keepalive) |k| k.begin(); // the GPU is busy: the idle ticker holds its commits
     defer if (srv.keepalive) |k| k.end();
+    const gate = if (srv.chunks.anchor and input.prompt != null and input.workspace == null)
+        srv.suffix_gate.enter(io, &request)
+    else
+        @import("suffix_gate.zig").Decision.ordinary;
+    defer if (gate == .lead) srv.suffix_gate.leave(io);
+    if (gate == .skip) request.chunks = try srv.chunks.starts(a, request.prompt);
     const bound = if (input.execution_witness and srv.witness != null) try witness_reply.admit(srv, a, &request, stops_opt.strings) else null;
+    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s };
+    defer if (gen.incremental) |*s| s.deinit();
+    gen.call_end = @import("chat_inkling2.zig").callEnd(srv, gen.required, request.structure);
+    if (srv.recipients and input.prompt == null) gen.recipient = try recipient_reply.Reading.of(a, srv.text, request.prompt, input.tools, prepared.reasoning);
+    if (@import("stream_tool_bridge.zig").eligible(&gen)) gen.incremental = try @import("stream_tool_bridge.zig").Stream.init(&gen);
+    var stop_hook: StopHook = .{ .srv = srv, .stops = .{ .strings = stops_opt.strings } };
+    if (gen.incremental != null) {
+        request.stop = null;
+    } else if (stops_opt.strings.len > 0) request.stop = .{ .ctx = &stop_hook, .check = StopHook.check };
     srv.engine.submit(id, &request, .{ .ctx = &box, .event = Mailbox.onEvent }) catch |e| return switch (e) {
         error.Busy => refusals.count(srv, .engine_busy, cx.wait(wait.engine_busy, "the engine is busy; retry shortly", .{})),
         error.Closed => refusals.count(srv, .engine_unavailable, cx.wait(wait.engine_unavailable, "the engine is unavailable; retry after it restarts", .{})),
@@ -452,14 +530,11 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
     };
     srv.release(preparing, null); // a background request waits only while a foreground one prepares
     preparing = false;
-    var gen: Generation = .{ .srv = srv, .a = a, .box = &box, .id = id, .asked = input.cancel, .reply_id = input.id, .seed = if (request.sampling) |v| v.seed else null, .report_seed = input.choices > 1, .sink = sink, .thinking = prepared.reasoning or (srv.text.vtable.format != .kimi and srv.info.capability(.reasoning) and reply_text.isChannel(srv.markers)), .chat = input.prompt == null, .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .ends = input.eos orelse srv.eos, .grammar = if (request.structure) |st| (if (st.after) |t| .{ .after = t } else .on) else .none, .max_tokens = if (input.prompt_only) 0 else request.max_tokens, .tools = input.tools, .token_ids = prepared.token_ids, .return_progress = request.return_progress, .lp = if (request.logprobs != null) .{ .positions = if (sink) |s| s.tokens != null else false, .opts = @import("kept_probs.zig").opts(input.logprobs, input.kept_probs, &request) } else null, .loop_stop = request.loop_stop, .single = fields_mod.flag(input.fields, "tool_call_single") orelse false, .required = fields_mod.flag(input.fields, "tool_call_required") orelse false, .recover = input.prompt == null and request.structure == null, .deadline_ns = prepared.deadline_ns, .message_starts = request.message_starts, .keep_s = request.keep_s };
-    gen.call_end = @import("chat_inkling2.zig").callEnd(srv, gen.required, request.structure);
     defer srv.noteRequest(prepared.prompt_len, cached_tokens.within(box.cached, prepared.prompt_len), gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds, if (box.stats.prefill_seconds != null) box.stats.queued_seconds else null);
     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
-    if (srv.recipients and input.prompt == null) gen.recipient = try recipient_reply.Reading.of(a, srv.text, request.prompt, input.tools, prepared.reasoning);
     const result: Failure!Reply = blk: {
         if (sink) |s| if (s.begin) |begin| begin(s.ctx, prepared.prompt_len) catch break :blk error.Cancelled;
-        if (sink != null and input.tools.len > 0 and srv.text.vtable.format != .kimi and !@import("chat_inkling2.zig").enabled(srv)) gen.calls = tool_stream.Streamer.init(a, input.tools) catch |e| break :blk e;
+        if (gen.incremental == null and sink != null and input.tools.len > 0 and srv.text.vtable.format != .kimi and !@import("chat_inkling2.zig").enabled(srv)) gen.calls = tool_stream.Streamer.init(a, input.tools) catch |e| break :blk e;
         gen.loop(gone) catch |e| break :blk e;
         break :blk gen.finish(cx, prepared.prompt_len, received, prepared.thinking, prepared.reasoning, effort, prepared.sampled, prepared.drafts);
     };
@@ -476,6 +551,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
         }
     }
     if (input.workspace) |call| if (call.revision) |revision| try workspace.metadata(a, &reply, revision);
+    reply.warm_prefix = prepared.warm_prefix;
     return reply;
 }
 

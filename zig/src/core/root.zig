@@ -1,8 +1,10 @@
 //! Backend-neutral engine parts: checkpoint files, the CUDA draft-depth rule, the copy index, the tokenizer.
 pub const stall_timeout = @import("stall_timeout.zig");
+pub const bos_sink_guard = @import("bos_sink_guard/root.zig");
 
 pub const startup_receipt = @import("profile").startup_receipt;
 pub const benchmark_group = @import("benchmark_group.zig");
+pub const ue8m0_codec = @import("ue8m0_codec/root.zig");
 pub const chunked_write = @import("chunked_write.zig");
 pub const weight_only = @import("weight_only.zig");
 pub const profile = @import("profile");
@@ -16,11 +18,22 @@ pub const exl3_ngram = @import("exl3_ngram.zig");
 pub const exlr8 = @import("exlr8.zig");
 pub const eaq_container = @import("eaq_container.zig");
 pub const digest_cache = @import("digest_cache.zig");
+pub const inflight_prefix = @import("inflight_prefix/root.zig");
+/// Opt-in host-RAM LRU of merged vision embeddings, content-keyed: see vision_embed_cache.zig.
+pub const vision_embed_cache = @import("vision_embed_cache.zig");
+pub const kv_brain = @import("kv_brain/kv_brain.zig");
 pub const checkpoint_identity = @import("checkpoint_identity.zig");
 pub const disk_checkpoint_identity = @import("disk_checkpoint_identity.zig");
 pub const artifact_resolution = @import("artifact_resolution.zig");
 pub const deployment_fit = @import("deployment_fit.zig");
 pub const low_memory_plan = @import("low_memory_plan.zig");
+pub const low_memory_plan_bridge = @import("low_memory_plan_bridge.zig");
+pub const fit_request = @import("fit_request.zig");
+pub const parallel = @import("parallel.zig");
+pub const fit_domains = @import("fit_domains.zig");
+pub const fit_receipt = @import("fit_receipt.zig");
+pub const fit_contract = @import("fit_contract.zig");
+pub const fit_checkpoint = @import("fit_checkpoint.zig");
 pub const expert_strip = @import("expert_strip.zig");
 pub const workspace_manifest = @import("workspace_manifest.zig");
 pub const checkpoint_read_ahead = @import("checkpoint_read_ahead.zig");
@@ -38,11 +51,13 @@ pub const draft_depth = @import("draft_depth.zig");
 pub const prompt_tail = @import("prompt_tail.zig");
 pub const CopyIndex = @import("copy_index.zig").CopyIndex;
 pub const recurrent_workspace = @import("recurrent_workspace.zig");
+pub const phase_arena = @import("phase_arena.zig"); // phase-disjoint device buffers sharing one allocation
 pub const tokenizer = @import("tokenizer"); // a module of its own, so the native server shares it
 pub const proposal_rows = @import("proposal_rows.zig");
 pub const torch_pth = @import("torch_pth.zig"); // torch.save archives read without Python: Drama 3's codec and ZONOS3's checkpoints
 pub const wav = @import("wav.zig"); // reference clips in, speech out
 pub const y4m = @import("y4m.zig"); // BT.709 YUV4MPEG2 out, beside the decoders that read clips in
+pub const gpu_preflight = @import("gpu_preflight/root.zig");
 pub const proposal_vocab = @import("proposal_vocab.zig");
 pub const ids_json = @import("ids_json.zig");
 pub const affine4_host = @import("affine4_host.zig");
@@ -51,6 +66,9 @@ pub const shard_edit = @import("shard_edit.zig");
 pub const lora_merge = @import("lora_merge_dir.zig");
 pub const runtime_lora = @import("runtime_lora.zig"); // exact PEFT overlays, never merged; MOSS-Image serves them
 pub const quant = @import("quant/quant.zig");
+pub const proxy_lm_head = @import("proxy_lm_head/root.zig");
+/// Diffusion host primitives every image and video family shares: seeded latents, FP32 schedulers and CFG.
+pub const diffusion = @import("diffusion/root.zig");
 // dflash_* contracts sit beside this file, deliberately unexported here; bound core roots re-export them.
 pub const nvfp4_rows = @import("nvfp4_rows.zig");
 pub const route_ref = @import("route_ref.zig");
@@ -59,10 +77,13 @@ pub const nvfp4_slice = @import("nvfp4_slice.zig");
 pub const registry = @import("registry.zig");
 pub const tuning = @import("tuning.zig");
 pub const tune_profile = @import("tune_profile.zig");
+pub const tune_select = @import("tune_select.zig");
 pub const tune_runner = @import("tune_runner.zig");
 pub const norms_ref = @import("norms_ref.zig");
 pub const l2_ref = @import("l2_ref.zig");
 pub const act_ref = @import("act_ref.zig");
+/// Byte-split-proof streaming parser for thinking, prose and tool calls: see stream_tool/root.zig.
+pub const stream_tool = @import("stream_tool/root.zig");
 pub const bf16_round = @import("bf16_round");
 pub const joint_schema = @import("joint_schema/joint_schema.zig");
 pub const rope_yarn = @import("rope_yarn.zig");
@@ -77,6 +98,8 @@ pub const sparse_index = @import("sparse_index.zig");
 pub const sparse_topology = @import("sparse_topology.zig");
 pub const nvfp4_store = @import("nvfp4_store.zig");
 pub const nvfp4_round = @import("nvfp4_round.zig");
+/// The NVFP4 W4A16 gate/up prefill contract: exact decode, packed tiles and K16 step sums on the host.
+pub const w4a16_gate_up = @import("w4a16_gate_up.zig");
 pub const index_rows = @import("index_rows.zig");
 pub const nvfp4_csf32 = @import("nvfp4_csf32.zig");
 pub const modelopt = @import("modelopt.zig");
@@ -106,17 +129,29 @@ pub const tfq6_moe_layout = @import("tfq3_format").tfq6_moe_layout;
 pub const audio = @import("audio.zig");
 pub const mel = @import("mel.zig");
 pub const kv_pool = @import("kv_pool.zig");
+pub const loop_order = @import("loop_order.zig");
+pub const nanbeige43 = @import("nanbeige43.zig");
+pub const draft_metadata = @import("draft_metadata.zig");
+pub const rope_words = @import("rope_words.zig");
 pub const kv_prompts = @import("kv_prompts.zig");
 pub const state_walk = @import("state_walk.zig");
 pub const resource_limits = @import("resource_limits");
 pub const scale_pairs = @import("scale_pairs.zig");
+pub const cuda_vmm_sleep = @import("cuda_vmm_sleep.zig");
+pub const cuda_vmm_sleep_cuda = @import("cuda_vmm_sleep_cuda.zig");
 
 test {
+    _ = bos_sink_guard;
+    _ = ue8m0_codec;
+    _ = rope_words;
+    _ = nanbeige43;
     _ = sparse_index;
+    _ = phase_arena;
     _ = scale_pairs;
     _ = sparse_topology;
     _ = nvfp4_store;
     _ = nvfp4_round;
+    _ = w4a16_gate_up;
     _ = index_rows;
     _ = torch_pth;
     _ = wav;
@@ -139,8 +174,11 @@ test {
     _ = shard_edit;
     _ = lora_merge;
     _ = quant;
+    _ = proxy_lm_head;
+    _ = diffusion;
     _ = runtime_lora;
     _ = quant.gptq;
+    _ = quant.pack_quantized;
     _ = nvfp4_rows;
     _ = route_ref;
     _ = nvfp4_csf;
@@ -155,6 +193,7 @@ test {
     _ = embed_ref;
     _ = contract;
     _ = tree_round;
+    _ = gpu_preflight;
     _ = attention_ref;
     _ = attention_range;
     _ = gdn_prep_ref;
@@ -173,10 +212,13 @@ test {
     _ = @import("dfloat11.zig");
     _ = dfloat11_config;
     _ = @import("checkpoint_coded_test.zig");
+    _ = @import("checkpoint_fitq.zig");
     _ = checkpoint_identity;
     _ = artifact_resolution;
     _ = deployment_fit;
     _ = low_memory_plan;
+    _ = parallel;
+    _ = fit_contract;
     _ = @import("expert_strip_test.zig");
     _ = @import("workspace_manifest_test.zig");
     _ = direct_io;
@@ -195,12 +237,15 @@ test {
     _ = picture;
     _ = qwen_vl;
     _ = image_rows;
+    _ = stream_tool;
     _ = @import("nvfp4_fixture_test.zig");
     _ = @import("drafter_release_test.zig");
     _ = @import("drafter_published.zig");
     _ = kv_pool;
     _ = kv_prompts;
     _ = state_walk;
+    _ = vision_embed_cache;
+    _ = kv_brain;
 }
 
 pub const frame_rounds = @import("frame_rounds.zig");
@@ -213,6 +258,7 @@ pub const exl3_prepare = @import("exl3_prepare.zig");
 pub const weight_only_contract = @import("contract/weight_only.zig");
 pub const weight_only_cuda_adapter = @import("weight_only_cuda_impl.zig").Adapter;
 pub const weight_only_metal_adapter = @import("weight_only_metal_impl.zig").Adapter;
+pub const weight_only_wide = @import("weight_only_wide_metal_impl.zig");
 pub const hc_activation = @import("hc_activation.zig");
 pub const hc_activation_contract = @import("contract/hc_activation.zig");
 pub const hc_activation_cuda_adapter = @import("hc_activation_cuda_impl.zig").Adapter;
@@ -223,3 +269,5 @@ pub const hc_pointwise_metal_adapter = @import("hc_pointwise_metal_impl.zig").Ad
 pub const hc_pointwise_contract = @import("contract/hc_pointwise.zig");
 pub const dflash_checkpoint = @import("dflash_checkpoint.zig");
 pub const fsr_trace = @import("fsr/trace.zig");
+
+pub const cow_prefix = @import("cow_prefix/root.zig");

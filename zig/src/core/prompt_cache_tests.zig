@@ -12,6 +12,7 @@ test {
     _ = @import("prompt_cache_interior_test.zig");
     _ = @import("prompt_cache_intermediate_test.zig");
     _ = @import("prompt_cache_branch_test.zig");
+    _ = @import("prompt_cache_dual_branch_test.zig");
     _ = @import("prompt_cache_newest_test.zig");
     _ = @import("prompt_cache_fork_test.zig");
     _ = @import("prompt_cache_give_test.zig");
@@ -28,4 +29,6 @@ test {
     _ = @import("prompt_cache_message_starts_test.zig");
     _ = @import("prompt_cache_why_test.zig");
     _ = @import("prompt_cache_remote_test.zig");
+    _ = @import("prompt_splice.zig");
+    _ = @import("prompt_cache_splice.zig");
 }

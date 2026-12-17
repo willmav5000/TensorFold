@@ -17,7 +17,7 @@ pub fn Gpu(comptime M: type) type {
     const Bf16 = if (@hasDecl(M, "Pipeline")) @import("metal_bf16.zig").Kernels(M) else void;
     const Q8 = if (@hasDecl(M, "Pipeline")) @import("metal_q8.zig").Cache(M) else void;
     const fast_ops = @import("metal_gpu_fast.zig");
-    const Projection = core.weight_only_metal_adapter(core.weight_only, M);
+    const Projection = core.weight_only_wide.Adapter(core.weight_only, M);
     const Activation = core.hc_activation_metal_adapter(core.hc_activation, M);
     const Pointwise = core.hc_pointwise_metal_adapter(core.hc_pointwise, M);
     const Hc = @import("metal_hc.zig").Kernels(M);
@@ -26,16 +26,21 @@ pub fn Gpu(comptime M: type) type {
     const Ple = @import("metal_ple.zig").Kernels(M);
     const Loop4Hc = @import("metal_loop4hc.zig").Kernels(M);
     const LoopWeights = @import("loop4hc_weights.zig").DeviceWeights(B);
+    const HcCascade = @import("metal_hc_cascade.zig").Kernels(M);
     return struct {
         const Self = @This();
         pub const Metal = M;
         pub const Storage = B;
+        pub const hc_cascade_ops = @import("metal_gpu_hc_cascade.zig");
+        pub const batch_ops = @import("metal_gpu_batch.zig");
         pub const kind: @import("native_admission.zig").Backend = .metal;
+        pub const has_exl3 = Exl3 != void; // false if core lacks exl3_projection; EXL3 packs then refuse at open
         pub const projection_rows = 8192; // Bf16 handles arbitrary rows; weight_only slices at core.weight_only.max_rows
         /// Only the real Metal module answers `ane.available`; recording stubs keep the GPU-only path.
         pub const has_ane = @hasDecl(M, "ane_share") and @hasDecl(M.ane, "available");
         const SharePtr = if (has_ane) ?*M.ane_share.Share else ?*const struct {};
         const AnePipes = if (has_ane) ?struct { lib: M.Library, pack: M.Pipeline, merge: M.Pipeline } else ?struct {};
+        verifier_plan: @import("verifier_plan.zig").Plan = .{},
         experts: ?Routed = null,
         tfp6: ?Tfp6 = null,
         exlr8: ?Exlr8 = null,
@@ -47,6 +52,8 @@ pub fn Gpu(comptime M: type) type {
         share: SharePtr = null,
         ane_pipes: AnePipes = null,
         projection: ?Projection.Kernels = null,
+        /// TF_QWEN4_METAL_PROJECTION=scalar forces main's body; wide loads require small aligned batches.
+        projection_body: core.weight_only_wide.Body = .wide,
         bf16: ?Bf16 = null,
         q8: ?Q8 = null,
         pre_normed: ?M.Buffer = null,
@@ -59,6 +66,7 @@ pub fn Gpu(comptime M: type) type {
         attention: ?Attention = null,
         lexical: ?Ple = null,
         loop4hc: ?Loop4Hc = null,
+        hc_cascade: ?HcCascade = null,
         /// TF_PLE_READAHEAD: advise the pages of a window's PLE rows before reading them (0 turns it off; default on).
         ple_readahead: bool = true,
         rope: ?M.Buffer = null,
@@ -66,7 +74,7 @@ pub fn Gpu(comptime M: type) type {
         profile: ?@import("profile.zig").Profile = null,
         fn isMetal4(b: *const B) bool {
             const has_m4 = comptime @hasDecl(M, "Queue") and @hasDecl(M.Queue, "isMetal4") and @hasDecl(M, "Device") and @hasDecl(M.Device, "tensorUnits");
-            return if (has_m4) b.queue.isMetal4() and b.device.tensorUnits() else false;
+            return if (has_m4) b.metal4_kernels and b.device.tensorUnits() else false;
         }
         pub fn supportsLastStateOnly(g: *const Self) bool {
             if (!isMetal4(g.backend)) return false;
@@ -81,9 +89,11 @@ pub fn Gpu(comptime M: type) type {
             const metal4 = isMetal4(b);
             const body = @embedFile("../../../kernels/metal/core/weight_only.h");
             const hc_body = @embedFile("../../../kernels/metal/core/hc_activation.h");
-            const projection_text = try Projection.source(a, body, (@embedFile("../../../kernels/metal/core/weight_only.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_fast_math.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_fast.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_argmax.metal")), false);
+            const projection_text = try Projection.scalarSource(a, body, (@embedFile("../../../kernels/metal/core/weight_only.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_fast_math.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_fast.metal") ++ @embedFile("../../../kernels/metal/core/weight_only_argmax.metal")), false);
             defer a.free(projection_text);
-            out.projection = try Projection.Kernels.load(b.device, projection_text, false);
+            const wide_text = try Projection.source(a, body, @embedFile("../../../kernels/metal/core/weight_only_wide.h"), @embedFile("../../../kernels/metal/core/weight_only_wide.metal"), false);
+            defer a.free(wide_text);
+            out.projection = try Projection.Kernels.load(b.device, projection_text, wide_text, false);
             if (comptime Bf16 != void) if (metal4) {
                 out.bf16 = try Bf16.load(b.device, true);
                 const pn_rows = @min(@as(usize, 8192), c.context);
@@ -118,6 +128,7 @@ pub fn Gpu(comptime M: type) type {
                 out.rope = try b.upload(std.mem.sliceAsBytes(table));
             }
             if (c.ple_count > 0) out.lexical = try Ple.load(a, b.device, c);
+            try @import("prefill_invariant.zig").apply(&out);
             return out;
         }
         pub fn loadExperts(g: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, rows: usize, p: *cfg.Problem) !void {
@@ -163,6 +174,10 @@ pub fn Gpu(comptime M: type) type {
             if (g.loop4hc != null) return;
             g.loop4hc = try Loop4Hc.load(g.backend.device);
         }
+        pub fn loadHcCascade(g: *Self, _: std.mem.Allocator) !void {
+            if (g.hc_cascade != null) return;
+            g.hc_cascade = try HcCascade.load(g.backend.device);
+        }
         pub fn sharedExpertForward(g: *Self, layer: usize, x: Tensor, acts: Tensor, out: Tensor) !void {
             if (Tfp6 == void) return error.Qwen4RoutedLayer;
             const packed_experts = if (g.tfp6) |*v| v else return error.Qwen4RoutedLayer;
@@ -180,6 +195,9 @@ pub fn Gpu(comptime M: type) type {
             if (Routed == void) return error.Qwen4RoutedLayer;
             try g.experts.?.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
         }
+        pub fn expertsRoutedOnly(g: *Self, layer: usize, x: Tensor, picks: Tensor, weights: Tensor, acts: Tensor, expert_out: Tensor, y: Tensor) !void {
+            return hc_cascade_ops.expertsRoutedOnly(g, layer, x, picks, weights, acts, expert_out, y);
+        }
         fn drop(g: *Self) void {
             if (Exlr8 != void) if (g.exlr8) |*e| e.deinit();
             if (Routed != void) if (g.experts) |*e| e.deinit();
@@ -188,7 +206,7 @@ pub fn Gpu(comptime M: type) type {
             if (Bf16Moe != void) if (g.bf16_moe) |*e| e.deinit(g.backend);
             if (Q8 != void) if (g.q8) |*k| k.deinit();
             if (Bf16 != void) if (g.bf16) |*k| k.deinit();
-            inline for (.{ "loop4hc", "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
+            inline for (.{ "hc_cascade", "loop4hc", "lexical", "attention", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.deinit();
             if (comptime has_ane) {
                 if (g.share) |s| s.deinit();
                 if (g.ane_pipes) |*p| {
@@ -209,13 +227,7 @@ pub fn Gpu(comptime M: type) type {
             g.drop();
         }
         pub fn enableQ8(g: *Self, a: std.mem.Allocator) void {
-            if (comptime Bf16 != void) if (g.bf16) |*b| {
-                b.enableQ8(a, g.backend.device);
-                return;
-            };
-            if (comptime Q8 != void) if (g.q8 == null) {
-                g.q8 = Q8.load(a, g.backend.device);
-            };
+            fast_ops.enableQ8(Bf16, Q8, g, a);
         }
         pub fn begin(g: *Self) !void {
             try g.backend.commands.?.begin();
@@ -270,7 +282,7 @@ pub fn Gpu(comptime M: type) type {
                 const n = @min(core.weight_only.max_rows, x.rows - from);
                 var sp = p;
                 sp.rows = @intCast(n);
-                try g.projection.?.encode(try g.encoder(), sp, try view(Projection.View, try x.subRows(from, n)), raw(Projection.View, w.weight), raw(Projection.View, w.scales), raw(Projection.View, w.biases), try view(Projection.View, try y.subRows(from, n)));
+                try g.projection.?.encode(try g.encoder(), core.weight_only_wide.forRows(g.projection_body, x.rows), sp, try view(Projection.View, try x.subRows(from, n)), raw(Projection.View, w.weight), raw(Projection.View, w.scales), raw(Projection.View, w.biases), try view(Projection.View, try y.subRows(from, n)));
             }
         }
         pub fn projectPair(g: *Self, w0: Model.Matrix, w1: Model.Matrix, x: Tensor, y0: Tensor, y1: Tensor) !bool {
@@ -417,7 +429,7 @@ pub fn Gpu(comptime M: type) type {
                 .mlx4, .mlx8 => s_row,
                 else => 0,
             };
-            try g.projection.?.encode(try g.encoder(), p, try view(Projection.View, x), tail(Projection.View, w.weight, skip * w_row), tail(Projection.View, w.scales, skip * s_row), tail(Projection.View, w.biases, skip * b_row), try view(Projection.View, y));
+            try g.projection.?.encode(try g.encoder(), g.projection_body, p, try view(Projection.View, x), tail(Projection.View, w.weight, skip * w_row), tail(Projection.View, w.scales, skip * s_row), tail(Projection.View, w.biases, skip * b_row), try view(Projection.View, y));
         }
         fn tail(comptime V: type, b: M.Buffer, off: usize) V {
             return .{ .buffer = b, .offset = off, .len = b.length() - off };

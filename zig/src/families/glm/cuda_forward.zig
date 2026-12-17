@@ -21,6 +21,7 @@ const q4 = @import("cuda_q4.zig");
 const taps_mod = @import("cuda_taps.zig");
 const state = @import("cuda_state.zig");
 const mm_mod = @import("cuda_mm.zig");
+const trace = @import("cuda_prefill_trace.zig");
 const prof_mod = @import("cuda_prof.zig");
 const images_mod = @import("cuda_images.zig");
 const exl3 = @import("cuda_exl3.zig");
@@ -54,11 +55,13 @@ pub const Modules = struct {
     packs: ?*const mm_mod.Packed = null, // the linears packed to 4, 6 or 8 bits (TF_GLM_DENSE_BITS, _HEAD_BITS)
     copy_rows: cuda.Function,
     put_slot: cuda.Function,
+    tfq3_grouped: bool, // TF_GLM_TFQ3_GROUPED_MOE (default off): opt-in TFQ3 grouped MoE and fused dense SwiGLU prefill
     pack_dense: cuda.Function,
     quant: quant.Kernels,
     q4: q4.Kernels,
     mla: ?cuda.mla.Mla, // `roped` (Config.rope: full GLM-5.3's 576-wide latent rows): the roped MLA image
     tfq3: ?cuda.tfq3.Kernels = null,
+    tfq3_prompt: ?cuda.tfq3.Prompt.Kernels = null,
     tfq5: ?cuda.tfq5.Kernels = null,
     tfq5_prefill: cuda.tfq5.PrefillKind = .fp16,
 
@@ -95,6 +98,7 @@ pub const Modules = struct {
         errdefer if (m.mla) |*x| x.unload();
         m.mul1 = null;
         m.tfq3 = null;
+        m.tfq3_prompt = null;
         m.tfq5 = null;
         m.tfq5_prefill = if ((try ctx.capability()) >= 89) .fp8 else .fp16;
         errdefer if (m.tfq3) |*x| x.unload();
@@ -102,7 +106,8 @@ pub const Modules = struct {
         if (with_tfq3) {
             var tk = try cuda.tfq3.Kernels.load(d);
             errdefer tk.unload();
-            try tk.reserve(512 * 16384, 64 * 34816 * 8, 64 * 8 * 2048);
+            try tk.reserve(512 * 16384, 64 * 34816 * 8, prefill_rows * 8 * 2048);
+            m.tfq3_prompt = try cuda.tfq3.Prompt.Kernels.resolve(tk.mod_moe);
             m.tfq3 = tk;
             var tk5 = try cuda.tfq5.Kernels.load(d);
             errdefer tk5.unload();
@@ -130,6 +135,11 @@ pub const Modules = struct {
         } else std.log.warn("TF_GLM_DSCORES=0: a decode window's index scores keep tf_glm_scores", .{});
         m.moe_direct = try @import("sys").environment.read(bool, "TF_GLM_MOE_DIRECT", false);
         if (m.moe_direct) std.log.info("TF_GLM_MOE_DIRECT=1: a decode window's EXL3 experts read flat picks, one slot sum", .{});
+        m.tfq3_grouped = try @import("sys").environment.read(bool, "TF_GLM_TFQ3_GROUPED_MOE", false);
+        if (m.tfq3_grouped) {
+            std.log.info("TF_GLM_TFQ3_GROUPED_MOE=1: opt-in TFQ3 grouped MoE and fused dense SwiGLU prefill", .{});
+            if (m.tfq3) |*x| try x.loadOpt(false);
+        }
         m.tiled = false;
         m.packs = null; // `m` starts undefined: the field default does not apply
         return m;
@@ -205,7 +215,7 @@ pub const Forward = struct {
         return if (f.ranks.len == 1 and !f.ranks[0].b.prefill) f.l2pf else null;
     }
     pub fn set(f: *const Forward) glue.Set {
-        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = f.ranks[0].b.prefill, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel, .dscore = if (f.m.dscore) |*x| x else null, .mla = if (f.m.mla) |*x| x else null, .tfq3 = if (f.m.tfq3) |*x| x else null, .tfq5 = if (f.m.tfq5) |*x| x else null, .tfq5_prefill = f.m.tfq5_prefill, .mul1 = if (f.m.mul1) |*r| r else null };
+        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = f.ranks[0].b.prefill, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel, .dscore = if (f.m.dscore) |*x| x else null, .mla = if (f.m.mla) |*x| x else null, .tfq3 = if (f.m.tfq3) |*x| x else null, .tfq3_grouped = f.m.tfq3_grouped, .tfq5 = if (f.m.tfq5) |*x| x else null, .tfq5_prefill = f.m.tfq5_prefill, .mul1 = if (f.m.mul1) |*r| r else null };
     }
     /// The layer sums' boundary (cuda_boundary.zig): every rank's fp32 partial into every gathered buffer.
     pub fn resolve(f: *const Forward, rows: usize) !void {
@@ -300,7 +310,7 @@ pub const Forward = struct {
     }
 
     pub fn moeKernels(f: *const Forward) moe.Kernels {
-        return .{ .set = f.set(), .experts = &f.m.experts, .exl3 = &f.m.exl3, .tfq3 = if (f.m.tfq3) |*x| x else null, .tfq5 = if (f.m.tfq5) |*x| x else null, .put_slot = f.m.put_slot, .prof = f.prof, .direct = f.m.moe_direct };
+        return .{ .set = f.set(), .experts = &f.m.experts, .exl3 = &f.m.exl3, .tfq3 = if (f.m.tfq3) |*x| x else null, .tfq3_prompt = f.m.tfq3_prompt, .tfq3_grouped = f.m.tfq3_grouped, .tfq5 = if (f.m.tfq5) |*x| x else null, .put_slot = f.m.put_slot, .prof = f.prof, .direct = f.m.moe_direct };
     }
 
     pub const Site = enum { mixer, ffn };
@@ -514,6 +524,10 @@ pub const Forward = struct {
     }
     fn mtpInput(f: *const Forward, ids: []const i32, hidden: []const u64, propose: bool, device_id: ?u64) !void {
         const n = ids.len;
+        const context = trace.mtpContext(n);
+        defer context.end();
+        const layer_stamp = trace.span(f.stream, .mtp_layer);
+        defer layer_stamp.end();
         try checkTokenIds(ids, f.ranks[0].w.config.vocab);
         const c = &f.ranks[0].w.config;
         const D: usize = c.hidden;
@@ -532,13 +546,17 @@ pub const Forward = struct {
             if (h != r.b.hin) try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(r.b.hin, h, n * D * 2, f.stream.handle), "cuMemcpyDtoDAsync");
             const m = r.w.mtp.?;
             const b = r.b;
+            const embed_stamp = trace.span(f.stream, .embed);
             try glue.embedB16(f.set(), f.stream, b.ids, r.w.embed, b.me, n, D, 1);
             // the head reads each row's next token: an image's rows one place on
             if (f.images) |im| try im.v.splice(f.stream, im.slot, r.st.mtp_len + 1, r.st.mtp_len + 1 + n, b.me, 1);
             if (r.st.mtp_len == 0) try f.d.check(f.d.api.cuMemsetD8Async(b.me, 0, D * 2, f.stream.handle), "cuMemsetD8Async"); // position 0's embedding is zeroed
+            embed_stamp.end();
             try glue.rmsnorm(f.set(), f.stream, b.me, D, m.enorm, b.mcat, 2 * D, null, c.eps, n, D);
             try glue.rmsnorm(f.set(), f.stream, b.hin, D, m.hnorm, b.mcat + D * 2, 2 * D, null, c.eps, n, D);
+            const projection_stamp = trace.span(f.stream, .mtp_projection);
             try b16.matmul(f.set(), f.stream, b.mcat, 2 * D, m.eh, b.mx, b.kda.mm_part, n, D, 2 * D, false);
+            projection_stamp.end();
             try glue.rmsnormBy(f.set(), f.stream, b.mx, D, m.layer.in_norm, b.normed, D, b.xs, c.eps, n, D);
             const nch = @min(latent.chunksFor(r.st.mtp_len + n), b.nch);
             const k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops(), .columns = f.dsaColumns(r) };
@@ -569,32 +587,5 @@ pub const Forward = struct {
         }
     }
     /// forward.commit: keep the first `keep` rows; window KDA layers take new states (replayed if fewer), conv shifted.
-    pub fn commit(f: *const Forward, keep: usize) !void {
-        for (f.ranks) |r| {
-            const st = r.st;
-            if (keep == 0 or keep > st.pending or (st.prompt and keep != st.pending)) return error.BadCommit;
-            if (!st.prompt and st.kda_layers > 0) {
-                const cur = st.cur[0];
-                for (st.cur) |x| if (x != cur) return error.KdaLayersOutOfStep;
-                if (keep < st.pending) {
-                    const h = st.heads;
-                    try kda.replayLayers(&f.m.kda, f.stream, .{
-                        .state_in = st.recAt(cur, 0),
-                        .state_stride = st.rec_layer / 4,
-                        .k = st.save_k,
-                        .v = st.save_v,
-                        .g = st.save_g,
-                        .b = st.save_b,
-                        .kv_stride = window_rows * h * kda.dk,
-                        .b_stride = window_rows * h,
-                        .state_out = st.recAt(1 - cur, 0),
-                    }, keep, h, st.kda_layers);
-                }
-                for (st.cur) |*x| x.* = 1 - x.*;
-                if (st.kda_layers > 0) try glue.convShift(f.set(), f.stream, st.conv, st.proj, keep, st.proj_layer, st.proj_row, st.kda_layers, st.conv_c);
-            }
-            st.pending = 0;
-            try st.setPos(f.stream, st.pos + keep);
-        }
-    }
+    pub const commit = @import("cuda_forward_commit.zig").commit;
 };

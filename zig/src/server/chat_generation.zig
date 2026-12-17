@@ -24,19 +24,7 @@ const nowNs = clock.nowNs;
 const seconds = clock.seconds;
 const deltaOf = reply_text.deltaOf;
 
-/// One chunk's logprobs: ``content`` always, as OpenAI clients read it, and ``key``'s entries.
-fn rowsOf(a: Allocator, key: []const u8, entries: Value) Allocator.Error!Value {
-    const o = try json.newObject(a);
-    try o.put(a, "content", .{ .array = &.{} });
-    try o.put(a, key, entries);
-    return .{ .object = o };
-}
-
-/// `d`'s logprobs: the `key` entries `settled` holds and, for a token stream, their raw token positions.
-fn putRows(a: Allocator, d: Value, settled: Value, key: []const u8) Allocator.Error!void {
-    try d.object.put(a, "logprobs", try rowsOf(a, key, settled.get(key).?));
-    if (settled.get("positions")) |at| try d.object.put(a, "logprob_positions", try rowsOf(a, key, at.get(key).?));
-}
+const putRows = @import("chat_logprob_rows.zig").putRows;
 
 pub const Generation = struct {
     srv: *Server,
@@ -65,6 +53,7 @@ pub const Generation = struct {
     progress_done: u32 = 0, // the rows of the last progress shown
     tools: []const Value,
     calls: ?tool_stream.Streamer = null,
+    incremental: ?@import("stream_tool_bridge.zig").Stream = null,
     recipient: ?recipient_reply.Reading = null, // a chat whose reply is messages to recipients (Muse Spark's)
     collected: std.ArrayList(u32) = .empty,
     visible: reply_text.Incremental = .{},
@@ -145,7 +134,7 @@ pub const Generation = struct {
             } else if (try @import("chat_inkling2.zig").endsBare(g, t)) {
                 g.reason = "stop";
                 g.srv.engine.cancel(g.id); // an Inkling 2 grammar's call or text message ended: the turn ends there
-            } else if (try g.stopHit()) {
+            } else if (if (g.incremental) |*s| try s.token(g, t) else try g.stopHit()) {
                 g.reason = "stop";
                 g.srv.engine.cancel(g.id); // the engine ends EOS and length itself; a stop string is the server's
             } else if (g.collected.items.len >= g.max_tokens) g.reason = "length";
@@ -163,6 +152,7 @@ pub const Generation = struct {
             };
             g.wrote_ns = nowNs(g.srv.io);
         }
+        if (g.incremental) |*s| return s.flush(g); // parsed as each token landed; sent after the token frame
         if (g.streaming_done) return;
         const fresh = @import("eos_phase.zig").streamed(before, g.ignore_eos, g.ends, chunk[0..landed]);
         if (fresh.ended) g.streaming_done = true;
@@ -324,8 +314,8 @@ pub const Generation = struct {
                     g.srv.engine.cancel(g.id); // the engine ends the stream: its tokens and usage stay whole
                 }
             };
-            if (chunk == null and @hasDecl(Gone, "beat")) {
-                // queueing and a long prefill send nothing: a client that times out a silent stream would leave
+            if (@hasDecl(Gone, "beat")) {
+                // queueing, a long prefill and a hidden think write nothing, chunks or not: the client would leave
                 const now = nowNs(g.srv.io);
                 const since = g.wrote_ns orelse now;
                 if (g.wrote_ns == null) g.wrote_ns = now;
@@ -356,13 +346,14 @@ pub const Generation = struct {
                 return cx.other(said);
             },
         };
+        if (g.incremental) |*s| try s.finish(g);
         // the server ended the reply at its deadline: a late token's EOS, stop string or cap never hides that
-        const ended = if (g.deadline_hit) "deadline" else natural;
+        const ended = if (g.deadline_hit) "deadline" else if (g.incremental) |s| s.reason(natural) else natural;
         const stopped: ?u32 = if (g.loop_stop) m.stats.loop_period else null;
         const reason = if (stopped != null) @import("loop_stop.zig").finish_reason else ended;
         const finished_ns = nowNs(g.srv.io);
         const content_tokens = if (g.grammar.keepsTrailing(g.ignore_eos)) g.collected.items else reply_text.stripTrailing(g.collected.items, g.ends);
-        const raw = try g.srv.text.decode(a, content_tokens);
+        const raw = if (g.incremental != null) "" else try g.srv.text.decode(a, content_tokens);
         const inkling = @import("chat_inkling2.zig").enabled(g.srv);
         const native: ?@import("native_reply.zig").Result = if (g.srv.text.vtable.format == .kimi) try @import("chat_kimi.zig").read(g, content_tokens, true) else if (inkling) try @import("chat_inkling2.zig").read(g, content_tokens, true) else null;
         const raw_visible = g.stops.visible(raw, false);
@@ -404,7 +395,8 @@ pub const Generation = struct {
             log.line("warning: a reply ended inside an unclosed think block on its own end-of-sequence, so its text is returned as the answer too", .{});
             content = reasoning.?;
         }
-        if (g.sink) |sink| {
+        if (g.sink != null and g.incremental == null) {
+            const sink = g.sink.?;
             const thought = g.streamed_reasoning.text.items;
             if (reasoning) |r| if (std.mem.startsWith(u8, r, thought) and r.len > thought.len)
                 try g.emit(sink, try deltaOf(a, "reasoning_content", r[thought.len..]));
@@ -435,7 +427,7 @@ pub const Generation = struct {
         try runtime.put(a, "tokens_per_second", .{ .float = if (decode_s > 0) @as(f64, @floatFromInt(decode_tokens)) / decode_s else 0 });
         try runtime.put(a, "seconds", .{ .float = @max(0, decode_s) }); // the reply's decode seconds, as tokens_per_second divides them
         try @import("grammar_metrics.zig").put(a, runtime, m.stats.grammar);
-        if (m.stats.gpu_seconds) |gpu| try runtime.put(a, "gpu_seconds", .{ .float = gpu }); // TF_Q27_PROFILE only
+        if (m.stats.gpu_seconds) |gpu| try runtime.put(a, "gpu_seconds", .{ .float = gpu }); // timed backends only
         if (m.stats.memory_version) |v| try runtime.put(a, "memory_version", try json.intValue(a, v)); // --slide only
         // Inkling 2's refused calls are dropped, never shown: say how many, as kept calls are counted
         if (inkling) if (native) |n| if (n.rejected_calls > 0) {
@@ -493,6 +485,17 @@ pub const Generation = struct {
         try spec.put(a, "accepted", try json.intValue(a, s.accepted));
         try spec.put(a, "acceptance_rate", .{ .float = if (s.drafted > 0) @as(f64, @floatFromInt(s.accepted)) / @as(f64, @floatFromInt(s.drafted)) else 0 });
         try spec.put(a, "tokens_per_round", .{ .float = if (s.rounds > 0) @as(f64, @floatFromInt(g.collected.items.len)) / @as(f64, @floatFromInt(s.rounds)) else 0 });
+        try @import("replay_tokens.zig").counters(a, spec, s);
+        if (s.adaptive) |counts| {
+            const adaptive = try json.newObject(a);
+            try adaptive.put(a, "edit_cache", .{ .bool = counts.edit_cache });
+            try adaptive.put(a, "suffix_vote", .{ .bool = counts.suffix_vote });
+            try adaptive.put(a, "adaptive_depth", .{ .bool = counts.adaptive_depth });
+            try adaptive.put(a, "voted_tokens", try json.intValue(a, counts.voted_tokens));
+            try adaptive.put(a, "voted_accepted", try json.intValue(a, counts.voted_accepted));
+            try adaptive.put(a, "adjusted_estimates", try json.intValue(a, counts.adjusted_estimates));
+            try spec.put(a, "adaptive", .{ .object = adaptive });
+        }
         const counters = try a.dupe(u8, m.telemetry); // parsed strings point into it: it outlives the box
         if (counters.len > 0) switch (try json.parse(a, counters)) {
             .ok => |v| try spec.put(a, "proposer", v),
@@ -501,9 +504,11 @@ pub const Generation = struct {
         const think_end: ?u32 = if (reasons) g.srv.text.tokenId(g.srv.markers.close) else null;
         var reply: Reply = .{
             .content = content,
-            .stop_sequence = g.stops.matched(raw),
+            .stop_sequence = if (g.incremental) |streaming| streaming.matched(g.stops.strings, reason) else g.stops.matched(raw),
             .reasoning = reasoning,
-            .tool_calls_streamed = g.calls != null and g.calls.?.streamed,
+            .tool_calls_streamed = g.incremental != null or (g.calls != null and g.calls.?.streamed),
+            .incremental_tools = g.incremental != null,
+            .incremental_complete = if (g.incremental) |streaming| streaming.complete else 0,
             .native_tool_format = native != null,
             .native_calls = if (native) |n| n.calls else null,
             .native_cut_calls = if (native) |n| n.cut_calls else false,

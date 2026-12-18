@@ -367,12 +367,23 @@ fn fail(message: []const u8) u8 {
 }
 
 fn modelType(a: std.mem.Allocator, io: std.Io, dir: []const u8, problem: *[]const u8) ![]const u8 {
-    const bytes = (try @import("checkpoint_config").read(a, io, dir, problem)) orelse
-        return if (@import("zonos_request").release.present(io, dir)) "zonos3" else "unknown"; // a release without config.json
+    const bytes = (try @import("checkpoint_config").read(a, io, dir, problem)) orelse {
+        if (@import("zonos_request").release.present(io, dir)) return "zonos3";
+        if (hasMistral5Params(a, io, dir)) return "mistral5";
+        return "unknown"; // a release without config.json
+    };
     const doc = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch return "unknown";
     if (doc != .object) return "unknown";
     const t = doc.object.get("model_type") orelse return "unknown";
     return if (t == .string) @import("checkpoint_config").canonicalModelType(t.string) else "unknown";
+}
+
+fn hasMistral5Params(a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
+    const path = std.fs.path.join(a, &.{ dir, "params.json" }) catch return false;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(2 << 20)) catch return false;
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch return false;
+    if (doc != .object) return false;
+    return doc.object.get("hybrid_layer_pattern") != null and doc.object.get("gdp") != null;
 }
 
 /// The family's defaults, generation_config.json's sampling, then the serve flags (family_sampling.resolve).

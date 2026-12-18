@@ -358,6 +358,7 @@ pub const Engine = struct {
     qwen3: *std.Build.Module,
     parse: *std.Build.Module,
     lighton: *std.Build.Module,
+    mistral5: *std.Build.Module,
     native: *std.Build.Module,
 };
 const runtimeModule = @import("hip_runtime.zig").module;
@@ -441,13 +442,8 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
     dots.addImport("lanes", lanes);
     dots.addImport("engine_api", api);
     dots.addImport("hip_serve", serve);
-    const parse = b.createModule(.{
-        .root_source_file = b.path("zig/src/families/nemotron_parse/hip.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{ .{ .name = "hip", .module = hip }, .{ .name = "core", .module = core }, .{ .name = "lanes", .module = lanes }, .{ .name = "engine_api", .module = api }, .{ .name = "hip_serve", .module = serve } },
-    });
+    const parse = b.createModule(.{ .root_source_file = b.path("zig/src/families/nemotron_parse/hip.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "hip", .module = hip }, .{ .name = "core", .module = core }, .{ .name = "lanes", .module = lanes }, .{ .name = "engine_api", .module = api }, .{ .name = "hip_serve", .module = serve } } });
+    const mistral5 = b.createModule(.{ .root_source_file = b.path("zig/src/families/mistral5/hip.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "hip", .module = hip }, .{ .name = "core", .module = core }, .{ .name = "lanes", .module = lanes }, .{ .name = "engine_api", .module = api }, .{ .name = "hip_serve", .module = serve } } });
     const native = b.createModule(.{
         .root_source_file = b.path("zig/src/native/hip.zig"),
         .target = target,
@@ -467,6 +463,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
             .{ .name = "dots_mocr", .module = dots },
             .{ .name = "nemotron_parse", .module = parse },
             .{ .name = "lighton_ocr", .module = lighton },
+            .{ .name = "mistral5", .module = mistral5 },
         },
     });
     return .{
@@ -480,6 +477,7 @@ pub fn engineModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
         .qwen3 = qwen3,
         .parse = parse,
         .lighton = lighton,
+        .mistral5 = mistral5,
         .native = native,
     };
 }
@@ -516,6 +514,7 @@ const groups = [_]Source{
     .{ .path = "quant/tfq6_moe.hip", .strict = true },
     .{ .path = "inkling2/norms.hip", .strict = true },
     .{ .path = "deepseek_v41/route.hip", .strict = true },
+    .{ .path = "mistral5/mistral5.hip", .strict = true },
 };
 /// What the group sources include, so an edit to one rebuilds them: every .hpp under the kernels root.
 const headers = @import("hip_headers.zig");

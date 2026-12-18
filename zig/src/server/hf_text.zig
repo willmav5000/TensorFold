@@ -5,6 +5,7 @@ const template = @import("template");
 const json = @import("json");
 const model_text = @import("model_text.zig");
 const KimiText = @import("kimi_text.zig").KimiText;
+const MistralText = @import("mistral_text.zig").MistralText;
 const dsv41_chat = @import("dsv41_chat");
 const dsv41 = if (@hasDecl(dsv41_chat, "template")) dsv41_chat.template else dsv41_chat;
 const Value = json.Value;
@@ -52,6 +53,7 @@ pub const HfText = struct {
     arena: std.heap.ArenaAllocator,
     tok: tokenizer.Tokenizer,
     native_kimi: ?*KimiText = null,
+    native_mistral: ?*MistralText = null,
     source: []const u8 = "",
     release_tokenizer_json: ?[]const u8 = null,
     native_deepseek: bool = false,
@@ -92,6 +94,20 @@ pub const HfText = struct {
             };
             return t;
         };
+        if (probe == .null) {
+            const params_path = std.fs.path.join(a, &.{ dir, "params.json" }) catch "";
+            const tekken_path = std.fs.path.join(a, &.{ dir, "tekken.json" }) catch "";
+            const has_params = params_path.len > 0 and if (std.Io.Dir.cwd().access(io, params_path, .{})) |_| true else |_| false;
+            const has_tekken = tekken_path.len > 0 and if (std.Io.Dir.cwd().access(io, tekken_path, .{})) |_| true else |_| false;
+            if (has_params and has_tekken) {
+                t.native_mistral = MistralText.load(gpa, io, dir) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    problem.* = try std.fmt.allocPrint(pa, "cannot load Mistral Tekken v15 tokenizer ({s})", .{@errorName(err)});
+                    return error.Load;
+                };
+                return t;
+            }
+        }
         const opened = try files.openTextTokenizer(io, a, gpa, try @import("zonos_request").release.tokenizerAt(a, io, dir), dir, probe, pa, problem);
         t.tok = opened.tok;
         t.release_tokenizer_json = if (opened.release) |b| b.json else null;
@@ -200,7 +216,7 @@ pub const HfText = struct {
     pub fn deinit(t: *HfText) void {
         if (t.compiled) |*c| c.deinit();
         if (t.tool_compiled) |*c| c.deinit();
-        if (t.native_kimi) |kimi| kimi.deinit() else t.tok.deinit();
+        if (t.native_kimi) |kimi| kimi.deinit() else if (t.native_mistral) |m| m.deinit() else t.tok.deinit();
         t.arena.deinit();
         t.gpa.destroy(t);
     }
@@ -229,6 +245,7 @@ pub const HfText = struct {
 
     pub fn text(t: *HfText) model_text.Text {
         if (t.native_kimi) |kimi| return kimi.text();
+        if (t.native_mistral) |m| return m.text();
         return .{ .exact_token_bytes = if (t.tok.decoder) |*d| d.tokenLocal() else false, .native_deepseek = t.native_deepseek and t.compiled == null, .native_inkling2 = t.native_inkling2 and (t.compiled != null or t.tool_compiled != null), .positional_without_tools = t.positional_without_tools, .positional_with_tools = t.positional_with_tools, .native_ernie = @import("hf_marks.zig").ernieActive(&t.tok), .deferred_native = @import("deferred_tools.zig").native(if (t.tool_source.len > 0) t.tool_source else t.source), .ctx = t, .vtable = &.{
             .encode = encodeFn,
             .decode = decodeFn,
@@ -251,7 +268,7 @@ pub const HfText = struct {
     }
 
     pub fn identity(t: *const HfText, a: Allocator) Allocator.Error![32]u8 {
-        return if (t.native_kimi) |kimi| kimi.identity() else tokenizer.identity(&t.tok, a);
+        return if (t.native_kimi) |kimi| kimi.identity() else if (t.native_mistral) |m| m.identity() else tokenizer.identity(&t.tok, a);
     }
 
     fn specialFn(ctx: *anyopaque, id: u32) bool {

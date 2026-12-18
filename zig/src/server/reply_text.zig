@@ -9,11 +9,15 @@ pub const Markers = struct { open: []const u8, close: []const u8, optional: bool
 pub const think_markers: Markers = .{ .open = "", .close = "</think>" };
 /// MiniMax-M3's adaptive thinking: the reply writes `<mm:think>...</mm:think>` itself, or `</mm:think>` alone.
 pub const mm_markers: Markers = .{ .open = "", .close = "</mm:think>" };
+/// Mistral 5's native reasoning block: `[THINK]...[/THINK]`.
+pub const mistral_think_markers: Markers = .{ .open = "", .close = "[/THINK]", .optional = true };
 /// The opener a reply writes itself when its template leaves the think block to it (Kolibri 1's and MiniMax-M3's do).
 const think_open = "<think>";
 
 fn openerOf(m: Markers) []const u8 {
-    return if (std.mem.eql(u8, m.close, mm_markers.close)) "<mm:think>" else think_open;
+    if (std.mem.eql(u8, m.close, mm_markers.close)) return "<mm:think>";
+    if (std.mem.eql(u8, m.close, mistral_think_markers.close)) return "[THINK]";
+    return think_open;
 }
 pub const channel_markers: Markers = .{ .open = "<|channel>thought", .close = "<channel|>" };
 /// (opener, closer) of a tool call's markup: Qwen's, Gemma 4's, DeepSeek-V4's DSML block, LFM2's, V4.1's spaced DSML.

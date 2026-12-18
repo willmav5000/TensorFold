@@ -15,11 +15,21 @@ pub fn ofThis(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Identity {
 
 /// The digests of `program` (this executable) and of the checkpoint in `dir`; paths are not part of them.
 pub fn of(gpa: std.mem.Allocator, io: std.Io, program: []const u8, dir: []const u8) !Identity {
-    const config = try std.fs.path.join(gpa, &.{ dir, "config.json" });
-    defer gpa.free(config);
+    const cfg_digest = blk: {
+        const config = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+        defer gpa.free(config);
+        break :blk fileDigest(gpa, io, config) catch |err| switch (err) {
+            error.FileNotFound => {
+                const params = try std.fs.path.join(gpa, &.{ dir, "params.json" });
+                defer gpa.free(params);
+                break :blk try fileDigest(gpa, io, params);
+            },
+            else => return err,
+        };
+    };
     return .{
         .program = try fileDigest(gpa, io, program),
-        .config = try fileDigest(gpa, io, config),
+        .config = cfg_digest,
         .weights = try weightsDigest(gpa, io, dir),
     };
 }
@@ -49,18 +59,26 @@ fn weightsDigest(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ![32]u8 {
     const a = arena.allocator();
     var h = Sha256.init(.{});
     var names: std.ArrayList([]const u8) = .empty;
-    const index_path = try std.fs.path.join(a, &.{ dir, "model.safetensors.index.json" });
-    if (std.Io.Dir.cwd().readFileAlloc(io, index_path, a, .limited(1 << 26))) |text| {
+    const index_text: ?[]u8 = blk: {
+        for ([_][]const u8{ "model.safetensors.index.json", "consolidated.safetensors.index.json" }) |idx_name| {
+            const index_path = try std.fs.path.join(a, &.{ dir, idx_name });
+            if (std.Io.Dir.cwd().readFileAlloc(io, index_path, a, .limited(1 << 26))) |text| {
+                break :blk text;
+            } else |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            }
+        }
+        break :blk null;
+    };
+    if (index_text) |text| {
         h.update(text);
         const root = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
         if (root != .object) return error.BadIndex;
         const map = root.object.get("weight_map") orelse return error.BadIndex;
         if (map != .object) return error.BadIndex;
         for (map.object.values()) |v| if (v == .string) try names.append(a, v.string);
-    } else |err| switch (err) {
-        error.FileNotFound => try names.append(a, "model.safetensors"),
-        else => return err,
-    }
+    } else try names.append(a, "model.safetensors");
     std.mem.sort([]const u8, names.items, {}, lessThan);
     var last: []const u8 = "";
     for (names.items) |name| {

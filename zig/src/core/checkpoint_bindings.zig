@@ -6,9 +6,18 @@ pub fn validate(a: std.mem.Allocator, io: std.Io, dir: []const u8, paths: []cons
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const path = try std.fs.path.join(scratch, &.{ dir, "model.safetensors.index.json" });
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, scratch, .limited(st.index.max_bytes)) catch |err|
-        return if (err == error.FileNotFound) {} else err;
+    const text: []u8 = blk: {
+        for ([_][]const u8{ "model.safetensors.index.json", "consolidated.safetensors.index.json" }) |idx_name| {
+            const path = try std.fs.path.join(scratch, &.{ dir, idx_name });
+            if (std.Io.Dir.cwd().readFileAlloc(io, path, scratch, .limited(st.index.max_bytes))) |t| {
+                break :blk t;
+            } else |err| {
+                if (err == error.FileNotFound) continue;
+                return err;
+            }
+        }
+        return;
+    };
     const names = try scratch.alloc([]const u8, paths.len);
     for (paths, names) |p, *n| n.* = p[dir.len + 1 ..];
     return validateText(scratch, text, names, files, prefixes);

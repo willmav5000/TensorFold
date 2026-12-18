@@ -16,15 +16,18 @@ pub const limitBytes = memory.limitBytes;
 pub const admit = memory.admit;
 pub const counts = memory.counts;
 
-/// The model's window (config.json's max_position_embeddings, text_config's first), 0 when it names none.
+/// The model's window (config.json or params.json max_position_embeddings), 0 when it names none.
 pub fn modelContext(a: Allocator, io: std.Io, dir: []const u8) i64 {
-    const path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return 0;
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20)) catch return 0;
-    const doc = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch return 0;
-    if (doc != .object) return 0;
-    const text = if (doc.object.get("text_config")) |t| (if (t == .object) t else doc) else doc;
-    const limit = text.object.get("max_position_embeddings") orelse doc.object.get("max_position_embeddings") orelse return 0;
-    return if (limit == .integer and limit.integer > 0) limit.integer else 0;
+    for ([_][]const u8{ "config.json", "params.json" }) |name| {
+        const path = std.fs.path.join(a, &.{ dir, name }) catch continue;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20)) catch continue;
+        const doc = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch continue;
+        if (doc != .object) continue;
+        const text = if (doc.object.get("text_config")) |t| (if (t == .object) t else doc) else doc;
+        const limit = text.object.get("max_position_embeddings") orelse doc.object.get("max_position_embeddings") orelse continue;
+        if (limit == .integer and limit.integer > 0) return limit.integer;
+    }
+    return 0;
 }
 
 /// Prompt plus reply tokens a request may use: --context (0: the model's window), else the family default within it.

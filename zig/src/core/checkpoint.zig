@@ -24,9 +24,20 @@ pub fn shardFiles(gpa: std.mem.Allocator, io: Io, dir: []const u8) ![][:0]u8 {
         for (names.items) |n| gpa.free(n);
         names.deinit(gpa);
     }
-    const index = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
-    defer gpa.free(index);
-    if (Io.Dir.cwd().readFileAlloc(io, index, gpa, .limited(1 << 26))) |text| {
+    const index_text: ?[]u8 = blk: {
+        for ([_][]const u8{ "model.safetensors.index.json", "consolidated.safetensors.index.json" }) |idx_name| {
+            const index = try std.fs.path.join(gpa, &.{ dir, idx_name });
+            defer gpa.free(index);
+            if (Io.Dir.cwd().readFileAlloc(io, index, gpa, .limited(1 << 26))) |text| {
+                break :blk text;
+            } else |err| {
+                if (err == error.FileNotFound) continue;
+                return err;
+            }
+        }
+        break :blk null;
+    };
+    if (index_text) |text| {
         defer gpa.free(text);
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
         defer parsed.deinit();
@@ -39,8 +50,7 @@ pub fn shardFiles(gpa: std.mem.Allocator, io: Io, dir: []const u8) ![][:0]u8 {
             try names.ensureUnusedCapacity(gpa, 1);
             names.appendAssumeCapacity(try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ dir, file }, 0));
         }
-    } else |err| {
-        if (err != error.FileNotFound) return err;
+    } else {
         var d = try Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
         defer d.close(io);
         var it = d.iterate();

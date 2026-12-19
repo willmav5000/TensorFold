@@ -45,6 +45,8 @@ pub const gemma4_fused = @embedFile("gemma4/fused.metal");
 pub const gemma4_prompt_attention = @embedFile("gemma4/prompt_attention.metal");
 /// The u32 copy kernels' macros (core/copy_u32.metal), ahead of the glue that instantiates them.
 pub const core_copy_u32 = @embedFile("core/copy_u32.metal");
+pub const lbf11_pack = @embedFile("core/lbf11_common.h") ++ @embedFile("core/lbf11_pack.metal");
+pub const lbf11_gemv = @embedFile("core/lbf11_common.h") ++ @embedFile("core/lbf11_gemv.metal");
 /// A hyper-connection stream's RMS from its partial sums (core/stream_rinv.metal), ahead of the HC glue that calls it.
 pub const core_stream_rinv = @embedFile("core/stream_rinv.metal");
 /// The prefill GEMM template and its one kernel macro, ahead of every family's gemm_nax instantiations.
@@ -126,7 +128,7 @@ pub const core_grammar_mask = @embedFile("core/grammar_mask.metal");
 pub const counter_probe = @embedFile("core/counter_probe.metal");
 
 /// Routed experts with an expert's member rows two or four at a time (each row's sums unchanged).
-pub const nemotron_experts = @embedFile("nemotron_experts.metal");
+pub const nemotron_experts = @embedFile("nemotron/rowdot.h") ++ "\n" ++ @embedFile("nemotron_experts.metal");
 
 /// Tree windows: Mamba by parent, attention by logical key position, KV compaction, row gathers, draft top-k.
 pub const nemotron_tree = @embedFile("nemotron_tree.metal");
@@ -488,3 +490,6 @@ pub const dory_fp8_pre_m5 = dory_src.fp8_pre_m5;
 pub const core_w4a8_nax = @embedFile("core/w4a8_nax.metal");
 /// Opt-in readout_only weight-space probe (WSP) Metal kernels (core/wsp_metal.zig).
 pub const core_wsp_readout = @embedFile("core/wsp_readout.metal");
+
+pub const core_fitq_dequant = @embedFile("core/fitq_dequant.metal");
+pub const core_fitq_rot_gemv = core_fitq_dequant ++ @embedFile("core/fitq_rot_gemv.metal");

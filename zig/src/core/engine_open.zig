@@ -49,6 +49,8 @@ pub const Open = struct {
     rope_yarn: ?f64 = null, // --rope-yarn: YaRN over the checkpoint's trained window; families without it refuse
     /// --record: each stream's committed rows and tapped features written under this folder, for drafter training.
     record: ?[]const u8 = null,
+    /// --record-lens: Jacobian lens safetensors file selecting the tapped layers for --record.
+    record_lens: ?[]const u8 = null,
     /// --glp: the control vector the engine applies to the residual stream (null: none).
     glp: ?glp.Glp = null,
     speed_up: ?[]const u8 = null,
@@ -119,7 +121,7 @@ pub const Open = struct {
     myelin: bool = false,
     myelin_cache_dir: ?[]const u8 = null,
     myelin_no_cache: bool = false,
-    /// --myelin-day0: Day-0 serves a model type no Metal engine claims, if its config and tensors pass day0_admit.zig.
+    /// --myelin-day0: force Day-0 Universal Block Graph engine even when a handwritten family claims model_type.
     myelin_day0: bool = false,
     /// --loop-cd-omega: the overlay's LoopCD-Hidden weight after its last pass (null: the sidecar's loop_cd_omega).
     loop_cd_omega: ?f32 = null,

@@ -80,6 +80,7 @@ pub const Args = struct {
     tool_think_close: bool = false,
     responses_strict: bool = false, // a required or named tool call closes thinking in time for the call
     no_drafts: bool = false,
+    no_pull: bool = false, // --no-pull: refuse uncached Hugging Face repo ids instead of pulling automatically
     auto_fit: bool = false, // --auto-fit: the `tensorfold fit` contract before the load (cli.zig's fit, opt-in)
     keep_warm: i64 = 900, // seconds the idle keepalive runs after the last request ends (0: off)
     // Seconds idle past the last request before closing (0: never; next request reloads).
@@ -98,6 +99,7 @@ pub const Args = struct {
     drafter_bits: u8 = 4,
     rope_yarn: ?f64 = null, // YaRN with this factor over the checkpoint's trained window (Qwen3.5/3.6 on CUDA)
     record: ?[]const u8 = null, // drafter training rows written under this folder
+    record_lens: ?[]const u8 = null, // Jacobian lens safetensors selecting --record tap layers
     kv_cache: []const u8 = "bf16", // fp8: e4m3 attention caches with a scale a row, about twice the context
     prompt_precision: []const u8 = "bf16", // int8: prompt matmuls quantize their inputs to int8 a 64-input group
     slide_forget: bool = false,

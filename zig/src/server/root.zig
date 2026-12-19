@@ -18,6 +18,8 @@ pub const Server = server.Server;
 pub const Config = server.Config;
 
 test {
+    _ = @import("imprint_forget_test.zig");
+    _ = @import("draft_hint_test.zig");
     _ = @import("cache_flush.zig");
     _ = @import("qwen4_release_assets_test.zig");
     _ = @import("qwen4_release_assets.zig");
@@ -106,6 +108,7 @@ test {
     _ = @import("tool_parse_bounds_test.zig");
     _ = @import("tool_json_close.zig");
     _ = @import("tool_lfm2.zig");
+    _ = @import("tool_mistral.zig");
     _ = @import("tool_lfm2_stream_test.zig");
     _ = @import("tool_minimax.zig");
     _ = @import("tool_stream.zig");
@@ -143,6 +146,7 @@ test {
     _ = @import("cli_config_test.zig");
     _ = @import("cli_backend_test.zig");
     _ = @import("cli_loop_cd_test.zig");
+    _ = @import("record_lens_cli_test.zig");
     if (comptime @import("builtin").os.tag != .windows) _ = @import("router/router_test.zig"); // spawns /bin/sh children
     _ = @import("unix_socket_cli_test.zig");
     _ = @import("listen_fd_test.zig");
@@ -264,6 +268,7 @@ test {
     _ = @import("stream_memory_wire_test.zig");
     _ = @import("warm_reasoning_test.zig");
     _ = @import("warm_prefix_test.zig");
+    _ = @import("ling_reply_test.zig");
     _ = @import("warm_hidden_tools_test.zig");
     _ = @import("warm_structured_test.zig");
     _ = @import("warm_tool_turn_test.zig");
@@ -528,6 +533,9 @@ test {
 test {
     _ = @import("slide_usage_live_test.zig");
     _ = @import("copy_codec.zig");
+    _ = @import("tool_boilerplate_draft_test.zig");
+    _ = @import("anthropic_tool_controls_test.zig");
+    _ = @import("tool_loop_guard_test.zig");
 }
 
 test {
@@ -542,4 +550,7 @@ test {
     _ = @import("stream_tool_wire_test.zig");
     _ = @import("stream_tool_order_test.zig");
     _ = @import("stream_tool_capability_test.zig");
+    _ = @import("speech_edit.zig");
+    _ = @import("responses_translate.zig");
+    _ = @import("tool_schema.zig");
 }

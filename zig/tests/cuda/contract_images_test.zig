@@ -49,8 +49,8 @@ test "contract image: all Qwen4 launches select their own embedded images" {
         try names.put(std.testing.allocator, r.launch.image, {});
         count += 1;
     }
-    // 53 existing launches, 105 fast controls and 6 argmax entries share four images; the paged twin has a fifth.
-    try std.testing.expectEqual(@as(usize, 165), count);
+    // 53 prior, 105 fast, 20 HCN, 6 argmax and 23 prefill entries share 4 images; the paged twin has a fifth.
+    try std.testing.expectEqual(@as(usize, 208), count);
     try std.testing.expectEqual(@as(usize, 5), names.count());
 }
 
@@ -67,4 +67,8 @@ test "contract image: EXLR8 projection and dense launches select distinct matchi
         try std.testing.expectEqualStrings(name, try resolve(name));
     for ([_][]const u8{ "exlr8_dens", "EXLR8", "exlr8_controls" }) |name|
         try std.testing.expectError(error.UnknownContractImage, resolve(name));
+}
+
+test "contract image: Thor sparse union selects its own embedded image" {
+    try std.testing.expectEqualStrings("thor_union", try resolve("thor_union"));
 }

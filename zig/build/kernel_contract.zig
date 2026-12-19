@@ -261,6 +261,7 @@ pub fn hostTests(b: *std.Build, family: *std.Build.Step) void {
 
 /// A compile-only root of metal_main.zig gets tf-kernel-contract's Inkling 2 and H3 image modules, the engine's shared.
 pub fn metalRootImports(b: *std.Build, engine: *std.Build.Module, root: *std.Build.Module) void {
+    root.addImport("fitq_plan", @import("metal_fitq_host.zig").module(b, root.resolved_target orelse b.graph.host, .debug, engine));
     root.addImport("w4a8_nax", w4Module(b, root.resolved_target orelse b.graph.host, .Debug, root.import_table.get("metal").?, root.import_table.get("kernel_sources").?));
     inline for (.{ "inkling2_metal", "inkling2_exl3_metal", "inkling2_glue_plan", "inkling2_loop_plan", "inkling2_small_ops_plan" }) |name| root.addImport(name, engine.import_table.get(name).?);
     root.addImport("inkling2_runtime_plan", runtimePlan(b, engine.import_table.get("inkling2_glue_plan").?));
@@ -287,6 +288,7 @@ pub fn metal(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .link_libc = true,
         .imports = &.{
             .{ .name = "metal", .module = metal_mod },
+            .{ .name = "fitq_plan", .module = @import("metal_fitq_host.zig").module(b, target, optimize, engine) },
             .{ .name = "tensorfold", .module = engine },
             .{ .name = "kernel_sources", .module = sources },
             .{ .name = "w4a8_nax", .module = w4Module(b, target, optimize, metal_mod, sources) },
@@ -356,6 +358,9 @@ pub fn metal(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         for (exe.root_module.import_table.keys(), exe.root_module.import_table.values()) |name, m| root.addImport(name, m);
         exl3_suites.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = root, .filters = &.{"dsv41 exl3 suite:"} })).step);
     }
+    const fd_qual_root = b.createModule(.{ .root_source_file = b.path("zig/tests/contract/metal_dsv41_exl3_fast_decode_qual.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    for (exe.root_module.import_table.keys(), exe.root_module.import_table.values()) |name, m| fd_qual_root.addImport(name, m);
+    b.step("test-dsv41-exl3-fast-decode-qual", "Fast decode full admitted-domain precision qualification sweep (Metal, CPU FP64)").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fd_qual_root, .filters = &.{"dsv41 exl3 qual:"} })).step);
     const ink2_fp8_root = b.createModule(.{ .root_source_file = b.path("zig/tests/contract/metal_inkling2_fp8_prefill.zig"), .target = target, .optimize = optimize, .link_libc = true });
     for (exe.root_module.import_table.keys(), exe.root_module.import_table.values()) |name, m| ink2_fp8_root.addImport(name, m);
     b.step("test-inkling2-fp8-contract", "Inkling 2 Mini Block-FP8 and prefill tl128 NAX gates 1-4 and planted controls on Metal").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ink2_fp8_root, .filters = &.{"inkling2 fp8 contract:"} })).step);

@@ -22,10 +22,10 @@ pub const Kind = enum { sliding, global };
 /// What `replaced` runs: nothing (float64 decides), the frozen baseline kernels, each row alone, each stream alone.
 pub const Mode = enum { reference, frozen, one_row, apart };
 /// A control's planted fault: a kernel's own, a launch's, or an input's.
-pub const Plant = enum { none, p_trunc, k_block, fold_1024, no_sink, no_gate };
+pub const Plant = enum { none, p_trunc, k_block, fold_1024, no_sink, no_gate, pf_chunks, pf_chunk, pf_kblock, pf_sink, pf_gate, pf_dead, unread, pf_unread };
 pub const Options = struct { kind: Kind, mode: Mode = .reference, plant: Plant = .none, exact_p: bool = false };
 
-/// Every registration: float64 against the plan's rows, then the byte comparisons, the exact cases, the five controls.
+/// Every registration: float64 against the plan's rows, then the byte comparisons, the exact cases, the controls.
 pub const registrations = [_]Options{
     .{ .kind = .sliding },
     .{ .kind = .global },
@@ -42,6 +42,14 @@ pub const registrations = [_]Options{
     .{ .kind = .global, .mode = .frozen, .plant = .fold_1024 },
     .{ .kind = .sliding, .plant = .no_sink },
     .{ .kind = .global, .plant = .no_gate },
+    .{ .kind = .sliding, .plant = .unread },
+    .{ .kind = .sliding, .plant = .pf_unread },
+    .{ .kind = .global, .mode = .frozen, .plant = .pf_chunks },
+    .{ .kind = .global, .mode = .frozen, .plant = .pf_chunk },
+    .{ .kind = .global, .mode = .frozen, .plant = .pf_kblock },
+    .{ .kind = .sliding, .mode = .frozen, .plant = .pf_sink },
+    .{ .kind = .global, .mode = .frozen, .plant = .pf_gate },
+    .{ .kind = .sliding, .mode = .frozen, .plant = .pf_dead },
 };
 
 const geometry: X.Geometry = .{ .heads = heads, .kv_heads = kv, .extent = ref.extent };
@@ -90,7 +98,7 @@ fn baseName(o: Options) []const u8 {
         "inkling2 xpu attn global rows at bf16 P's own bits (q 0, no sink, gate 1, integer v)";
     const sliding = o.kind == .sliding;
     return switch (o.mode) {
-        .reference => if (sliding) "inkling2 xpu attn ink2_attn, ink2_attn_pq + ink2_merge (sliding layers: window 1,024, 128-key chunks)" else "inkling2 xpu attn ink2_attn, ink2_attn_pq + ink2_merge (global layers: 256-key chunks)",
+        .reference => if (sliding) "inkling2 xpu attn ink2_attn + ink2_merge, ink2_attn_pf (sliding layers: window 1,024, 128-key chunks)" else "inkling2 xpu attn ink2_attn + ink2_merge, ink2_attn_pf (global layers: 256-key chunks)",
         .frozen => if (sliding) "inkling2 xpu attn sliding layers against the frozen ink-xpu-baseline kernels" else "inkling2 xpu attn global layers against the frozen ink-xpu-baseline kernels",
         .one_row => if (sliding) "inkling2 xpu attn sliding verify rows and prompt windows against one-row decode" else "inkling2 xpu attn global verify rows and prompt windows against one-row decode",
         .apart => if (sliding) "inkling2 xpu attn sliding: three streams' rows and caches in one launch" else "inkling2 xpu attn global: three streams' rows and caches in one launch",
@@ -123,6 +131,14 @@ fn named(o: Options) []const u8 {
         .fold_1024 => "control: inkling2 xpu attn global rows folded in 1,024-key chunks instead of 256",
         .no_sink => "control: inkling2 xpu attn sliding rows merged without their sink",
         .no_gate => "control: inkling2 xpu attn global rows merged without their gate",
+        .unread => "control: inkling2 xpu attn sliding rows with the unwritten ring rows outside a tile's keys in P.V",
+        .pf_unread => "control: inkling2 xpu attn sliding prompt rows with the unwritten ring rows outside a tile's keys in P.V",
+        .pf_chunks => "control: inkling2 xpu attn global prompt rows with their chunks folded last to first",
+        .pf_chunk => "control: inkling2 xpu attn global prompt rows with their last chunk forgotten",
+        .pf_kblock => "control: inkling2 xpu attn global prompt rows with a tile's 16-key blocks summed last to first in P.V",
+        .pf_sink => "control: inkling2 xpu attn sliding prompt rows folded without their sink",
+        .pf_gate => "control: inkling2 xpu attn global prompt rows folded without their gate",
+        .pf_dead => "control: inkling2 xpu attn sliding prompt rows with a pass that has live slots skipped as dead",
     };
 }
 
@@ -162,6 +178,14 @@ pub const Attn = struct {
         const ctl: ?xpu.Kernel = switch (o.plant) {
             .p_trunc => try dev.kernel(.inkling2_controls, "tf_ctl_ink2_attn_ptrunc", .{ 128, 1, 1 }),
             .k_block => try dev.kernel(.inkling2_controls, "tf_ctl_ink2_attn_kblock", .{ 128, 1, 1 }),
+            .unread => try dev.kernel(.inkling2_controls, "tf_ctl_ink2_attn_unread", .{ 128, 1, 1 }),
+            .pf_unread => try dev.kernel(.inkling2_controls, "tf_ctl_ink2_attn_pf_unread", .{ 128, 1, 1 }),
+            .pf_chunks => try dev.kernel(.inkling2_controls, "tf_ctl_ink2_attn_pf_chunks", .{ 128, 1, 1 }),
+            .pf_chunk => try dev.kernel(.inkling2_controls, "tf_ctl_ink2_attn_pf_chunk", .{ 128, 1, 1 }),
+            .pf_kblock => try dev.kernel(.inkling2_controls, "tf_ctl_ink2_attn_pf_kblock", .{ 128, 1, 1 }),
+            .pf_sink => try dev.kernel(.inkling2_controls, "tf_ctl_ink2_attn_pf_sink", .{ 128, 1, 1 }),
+            .pf_gate => try dev.kernel(.inkling2_controls, "tf_ctl_ink2_attn_pf_gate", .{ 128, 1, 1 }),
+            .pf_dead => try dev.kernel(.inkling2_controls, "tf_ctl_ink2_attn_pf_dead", .{ 128, 1, 1 }),
             else => null,
         };
         return .{ .rig = .{ .a = a, .dev = dev }, .o = o, .kern = kern, .up = .{ .attn = attn, .pq = pq, .merge = merge }, .ctl = ctl };
@@ -233,6 +257,8 @@ pub const Attn = struct {
         const streams: usize = if (self.o.mode == .apart) 3 else if (rows >= 2 and rows <= X.decode_rows) 2 else 1;
         self.lay = fill_.Layout.of(layer, rows, shape.k, streams);
         if (self.o.exact_p and fill == .random) try self.data.makeExactP(a, self.lay, seed) else try self.data.make(a, self.lay, fill, seed);
+        // the frozen kernels read past a tile's keys: only the comparisons against the reference get the NaN rows
+        if (self.o.mode != .frozen) _ = self.data.plantUnread(self.lay);
         const d = &self.dev;
         const td = &self.data;
         d.q = try self.rig.input(std.mem.sliceAsBytes(td.q));
@@ -313,11 +339,14 @@ pub const Attn = struct {
         return .{ .rows = @intCast(self.shape.rows), .pos = d.pos, .seg_of = null, .segs = d.segs, .tiles = d.tiles, .n_tiles = d.n_tiles, .last_pos = @intCast(self.shape.k - 1), .streams = @intCast(self.lay.streams), .row0 = 0 };
     }
 
-    /// The plan as the forward calls it, on the kernels the options name (a control swaps the decode kernel).
+    /// The plan as the forward calls it on the selected kernels (a control swaps the decode or prompt kernel).
     pub fn run(self: *Attn) !void {
         const d = self.dev;
         var k = self.kern;
-        if (self.ctl) |ctl| k.attn = ctl;
+        if (self.ctl) |ctl| switch (self.o.plant) {
+            .pf_chunks, .pf_chunk, .pf_kblock, .pf_sink, .pf_gate, .pf_dead, .pf_unread => k.attn_pf = ctl,
+            else => k.attn = ctl,
+        };
         var layer = self.lay.layer;
         if (self.o.plant == .fold_1024) layer.chunk = 1024;
         const p: X.Partials = .{ .o = d.po, .ml = d.pml, .stride = X.slotsFor(layer, self.shape.k), .entries = self.entries() };

@@ -20,11 +20,13 @@ pub const Sets = struct {
     ernie5_5_hca: *@import("contract_ernie5_5_hca.zig").Set,
     ernie5_5_hca_attn: *@import("contract_ernie5_5_hca_attn.zig").Set,
     ernie5_5_vha: *@import("contract_ernie5_5_vha.zig").Set,
+    ernie5_5_vha_gathered: *@import("contract_ernie5_5_vha_gathered.zig").Set,
     ernie5_5_inv_rope: *@import("contract_ernie5_5_inv_rope.zig").Set,
     ernie5_5_out_gate: *@import("contract_ernie5_5_out_gate.zig").Set,
     ernie5_5_moe: *@import("contract_ernie5_5_moe.zig").Set,
     ernie5_5_dsp_tap: *@import("contract_ernie5_5_dsp_tap.zig").Set,
     ernie5_5_dsp_pick: *@import("contract_ernie5_5_dsp_pick.zig").Set,
+    ernie5_5_dsp_halves: *@import("contract_ernie5_5_dsp_halves.zig").Set,
     ernie5_5_hca_lists: *@import("contract_ernie5_5_hca_lists.zig").Set,
     ernie5_5_draw: *@import("contract_ernie5_5_draw.zig").Set,
     gigachat4_norm: *@import("contract_gigachat4_norm.zig").Set,
@@ -40,6 +42,7 @@ pub const Sets = struct {
     grouped: *Grouped,
     flashnext: *@import("contract_flashnext_more.zig").Set,
     flashnext_dflash2: *@import("contract_flashnext_dflash2.zig").Set,
+    flashnext_dflash2_batch: *@import("contract_flashnext_dflash2_batch.zig").Set,
     flashnext_scale_idx: *@import("contract_flashnext_scale_index.zig").Set,
     exl3: *@import("contract_exl3.zig").Set,
     tfq5: *@import("contract_tfq5.zig").Set,
@@ -101,6 +104,8 @@ pub const Sets = struct {
         errdefer ernie5_5_hca_attn.deinit();
         const ernie5_5_vha = try @import("contract_ernie5_5_vha.zig").Set.init(gpu, s, a, list);
         errdefer ernie5_5_vha.deinit();
+        const ernie5_5_vha_gathered = try @import("contract_ernie5_5_vha_gathered.zig").Set.init(gpu, s, a, list, &ernie5_5_vha.hca);
+        errdefer ernie5_5_vha_gathered.deinit();
         const ernie5_5_inv_rope = try @import("contract_ernie5_5_inv_rope.zig").Set.init(gpu, s, a, list);
         errdefer ernie5_5_inv_rope.deinit();
         const ernie5_5_out_gate = try @import("contract_ernie5_5_out_gate.zig").Set.init(gpu, s, a, list);
@@ -111,6 +116,8 @@ pub const Sets = struct {
         errdefer ernie5_5_dsp_tap.deinit();
         const ernie5_5_dsp_pick = try @import("contract_ernie5_5_dsp_pick.zig").Set.init(gpu, s, a, list);
         errdefer ernie5_5_dsp_pick.deinit();
+        const ernie5_5_dsp_halves = try @import("contract_ernie5_5_dsp_halves.zig").Set.init(gpu, s, a, list);
+        errdefer ernie5_5_dsp_halves.deinit();
         const ernie5_5_hca_lists = try @import("contract_ernie5_5_hca_lists.zig").Set.init(gpu, s, a, list);
         errdefer ernie5_5_hca_lists.deinit();
         const ernie5_5_draw = try @import("contract_ernie5_5_draw.zig").Set.init(gpu, s, a, list);
@@ -144,6 +151,8 @@ pub const Sets = struct {
         errdefer flashnext.deinit();
         const flashnext_dflash2 = try @import("contract_flashnext_dflash2.zig").Set.init(gpu, s, controls, a, list);
         errdefer flashnext_dflash2.deinit();
+        const flashnext_dflash2_batch = try @import("contract_flashnext_dflash2_batch.zig").Set.init(gpu, s, a, list);
+        errdefer flashnext_dflash2_batch.deinit();
         const exl3 = try gpu.gpa.create(@import("contract_exl3.zig").Set);
         exl3.* = .{};
         errdefer {
@@ -262,11 +271,13 @@ pub const Sets = struct {
             .ernie5_5_hca = ernie5_5_hca,
             .ernie5_5_hca_attn = ernie5_5_hca_attn,
             .ernie5_5_vha = ernie5_5_vha,
+            .ernie5_5_vha_gathered = ernie5_5_vha_gathered,
             .ernie5_5_inv_rope = ernie5_5_inv_rope,
             .ernie5_5_out_gate = ernie5_5_out_gate,
             .ernie5_5_moe = ernie5_5_moe,
             .ernie5_5_dsp_tap = ernie5_5_dsp_tap,
             .ernie5_5_dsp_pick = ernie5_5_dsp_pick,
+            .ernie5_5_dsp_halves = ernie5_5_dsp_halves,
             .ernie5_5_hca_lists = ernie5_5_hca_lists,
             .ernie5_5_draw = ernie5_5_draw,
             .gigachat4_norm = gigachat4_norm,
@@ -282,6 +293,7 @@ pub const Sets = struct {
             .grouped = grouped,
             .flashnext = flashnext,
             .flashnext_dflash2 = flashnext_dflash2,
+            .flashnext_dflash2_batch = flashnext_dflash2_batch,
             .exl3 = exl3,
             .tfq5 = tfq5,
             .shared_down = shared_down,
@@ -365,6 +377,7 @@ pub const Sets = struct {
         sets.tfq5.deinit();
         sets.exl3.deinit();
         sets.gpa.destroy(sets.exl3);
+        sets.flashnext_dflash2_batch.deinit();
         sets.flashnext_dflash2.deinit();
         sets.flashnext.deinit();
         sets.grouped.deinit();
@@ -380,12 +393,14 @@ pub const Sets = struct {
         sets.ernie5_5_head.deinit();
         sets.ernie5_5_index.deinit();
         sets.ernie5_5_hca_attn.deinit();
+        sets.ernie5_5_vha_gathered.deinit();
         sets.ernie5_5_vha.deinit();
         sets.ernie5_5_inv_rope.deinit();
         sets.ernie5_5_out_gate.deinit();
         sets.ernie5_5_moe.deinit();
         sets.ernie5_5_dsp_tap.deinit();
         sets.ernie5_5_dsp_pick.deinit();
+        sets.ernie5_5_dsp_halves.deinit();
         sets.ernie5_5_hca_lists.deinit();
         sets.ernie5_5_moe_own.deinit();
         sets.ernie5_5_draw.deinit();

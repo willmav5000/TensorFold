@@ -9,6 +9,8 @@ const served = if (cuda.kernels.flashnext_qwen4_moe) flashnext_geom.qwen4_moe el
 
 /// The served shape set, which the device tests size their rows by.
 pub const shape = served;
+pub const shapes = flashnext_geom;
+pub const head_screen = @import("cuda_head_screen.zig");
 /// The TF_FLASHNEXT_* startup check; the tool mains take it here, as a file belongs to one module
 pub const env_validate = @import("env_validate.zig");
 pub const embed = @import("cuda_embed.zig");
@@ -129,6 +131,10 @@ pub const Tri = struct {
     pub fn lanesGlue(t: Tri) ?*const Glue {
         inline for (.{ "_attn_prep", "_pool", "_scores", "_chunks", "_merge" }) |name| if (t.glue(name) == null) return null;
         return t.own;
+    }
+
+    pub fn pleConvLanesFn(t: Tri) ?cuda.Function {
+        return if (t.glue("_ple_conv")) |g| g.f.ple_conv_lanes else null;
     }
 
     /// Fusing chunks and merge requires both operations to belong to our glue.
@@ -533,11 +539,12 @@ test "rmsnorm block is the next power of two at or above the group" {
 }
 
 pub const fn_back = @import("cuda_fn_back.zig");
-
 pub const gradient_gate = @import("cuda_gradient_gate.zig");
 test {
     _ = gradient_gate;
     _ = @import("rope_yarn_core_test.zig");
+    _ = @import("cuda_score.zig").NS(served).CapabilityCases(native.Cuda);
+    _ = @import("cuda_routed_plan_test.zig");
 }
 
 test "prompt tiles retain per-operation ownership" {
@@ -590,9 +597,4 @@ test "a captured entry takes the whole layer's heads only" {
     try std.testing.expectError(error.RowShape, t.attnPrep(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1e-6, 1, 0, .half, .{}));
     try std.testing.expectError(error.RowShape, t.attnChunks(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, .half, 1, true, .{}));
     try std.testing.expectError(error.RowShape, t.attnMerge(0, 0, 0, 0, 0, 0, 0, 1, .half, true));
-}
-
-test {
-    _ = @import("cuda_score.zig").NS(served).CapabilityCases(native.Cuda);
-    _ = @import("cuda_routed_plan_test.zig");
 }

@@ -13,7 +13,7 @@ const worker = @import("worker.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const model_type = "mistral5";
+pub const model_type = "mistral_large5";
 pub const formats: []const []const u8 = &.{"mxfp4-bf16"};
 pub const default_context: i64 = 16384;
 pub const prefill_step: u32 = 0;

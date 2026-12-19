@@ -12,18 +12,7 @@
 #define TF_FMA __fmaf_rn
 #define TF_HALF(bits) __half2float(__ushort_as_half(bits))
 #include "../metal/core/weight_only.h"
-__device__ __forceinline__ float hc_sigmoid(float x) {
-    const float e = tf_glue::tf_exp(-fabsf(x));
-    return x < 0 ? __fdiv_rn(e, __fadd_rn(1.0f,e)) : __fdiv_rn(1.0f, __fadd_rn(1.0f,e));
-}
-__device__ __forceinline__ float hc_silu(float x) {
-    const float e = tf_glue::tf_exp(-fabsf(x));
-    return __fdiv_rn(x < 0 ? __fmul_rn(x,e) : x, __fadd_rn(1.0f,e));
-}
-#define TF_HC_EXP tf_glue::tf_exp
-#define TF_HC_SIGMOID hc_sigmoid
-#define TF_HC_SILU hc_silu
-#include "../metal/core/hc_activation.h"
+#include "qwen4_hc_act.cuh"
 
 // Warps reduce independent 64-element groups; lane zero adds them in stock order before BF16 activation.
 template<int CONTROL>
@@ -33,8 +22,16 @@ __device__ __forceinline__ void qwen4_hcn_downact_run(
     const int row = blockIdx.y, col = blockIdx.x, lane = threadIdx.x & 31;
     __shared__ float groups[128];
     const TfWeightOnly p{1, 256, 8192, mlx8 ? 2 : 0, 64, 0, 0, 0, 1.0f};
+    // Exactly 128 complete groups of 64. Each lane accumulates its two elements in the scalar projection's order.
+    const unsigned short* wr = mlx8 || (reinterpret_cast<TF_INDEX>(weights) & 1u) ? nullptr :
+        reinterpret_cast<const unsigned short*>(weights) + col * 8192;
+    const unsigned short* xr = x + row * 8192;
     for (int group = threadIdx.x >> 5; group < 128; group += 8) {
-        float part = tf_wo_partial(x, weights, scales, biases, p, row, col, group * 64, lane, 0);
+        const int k = group * 64 + lane;
+        const float a = wr ? tf_wo_bf(wr[k]) : tf_wo_weight(weights, scales, biases, p, col, k);
+        const float b = wr ? tf_wo_bf(wr[k + 32]) : tf_wo_weight(weights, scales, biases, p, col, k + 32);
+        float part = __fmaf_rn(tf_wo_bf(xr[k]), a, 0.0f);
+        part = __fmaf_rn(tf_wo_bf(xr[k + 32]), b, part);
 #pragma unroll
         for (int offset = 16; offset; offset >>= 1)
             part = __fadd_rn(part, __shfl_xor_sync(0xffffffffu, part, offset));

@@ -89,6 +89,7 @@ pub const Trim = trim.Trim;
 test {
     _ = @import("logprob.zig");
     _ = @import("suffix_inactive_test.zig");
+    _ = @import("suffix_skip_test.zig");
     _ = @import("adaptive_flags_test.zig");
     _ = @import("copy_cap_test.zig");
     std.testing.refAllDecls(@This());
@@ -97,6 +98,7 @@ test {
     _ = @import("round_receipt.zig");
     _ = @import("plain_streams_test.zig");
     _ = @import("deep_chain_test.zig");
+    _ = @import("shared_heads_test.zig");
     _ = @import("late_draft_test.zig");
     _ = @import("long_loop.zig");
     _ = @import("long_loop_test.zig");
@@ -107,6 +109,7 @@ test {
     _ = @import("open_first_test.zig");
     _ = @import("open_trace_test.zig");
     _ = @import("recorder_test.zig");
+    _ = @import("drafted_features_test.zig");
     _ = @import("gpu_full_test.zig");
     _ = @import("gpu_launch_test.zig");
     _ = @import("gpu_top_test.zig");

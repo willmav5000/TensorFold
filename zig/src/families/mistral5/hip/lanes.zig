@@ -271,37 +271,35 @@ pub const M5Lanes = struct {
 
         const start_pos = lane.trunk.len;
         const logits_opt = try e.prefillChunk(lane.trunk, prompt[at..to], f.splices.items, is_last);
+        if (is_last) {
+            // Draw token 0 before mtpRun resets e.arena (which holds logits_opt).
+            try hip.raw.copy(lane.last_h, 0, e.h_buf.base() + (rows - 1) * row_bytes, row_bytes, e.stream.handle);
+            if (s.grammar != null and lane.first_row == null) {
+                lane.first_row = try f.gpa.alloc(u16, e.model.cfg.vocab_size);
+            }
+
+            var token: [1]u32 = undefined;
+            try e.drawer.draw(
+                e.ops(false),
+                e.stream,
+                logits_opt.?,
+                &.{.{
+                    .sampling = s.sampling,
+                    .position = prompt.len,
+                    .keep = if (s.grammar != null) lane.first_row else null,
+                }},
+                &token,
+                false,
+            );
+            _ = f.take(token[0]);
+        }
         if (lane.mtp) |hc| if (mtp_n > 0) {
             _ = try e.mtpRun(hc, mtp_next, e.h_buf.base(), start_pos, e.mtp_h_buf.base(), false);
         };
+        try e.stream.synchronize();
 
-        lane.fill_at = to;
-        if (!is_last) {
-            try e.stream.synchronize();
-            return false;
-        }
-
-        try hip.raw.copy(lane.last_h, 0, e.h_buf.base() + (rows - 1) * row_bytes, row_bytes, e.stream.handle);
-        if (s.grammar != null and lane.first_row == null) {
-            lane.first_row = try f.gpa.alloc(u16, e.model.cfg.vocab_size);
-        }
-
-        var token: [1]u32 = undefined;
-        try e.drawer.draw(
-            e.ops(false),
-            e.stream,
-            logits_opt.?,
-            &.{.{
-                .sampling = s.sampling,
-                .position = prompt.len,
-                .keep = if (s.grammar != null) lane.first_row else null,
-            }},
-            &token,
-            false,
-        );
-        _ = f.take(token[0]);
-        lane.fill_at = null;
-        return true;
+        lane.fill_at = if (is_last) null else to;
+        return is_last;
     }
 
     fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {

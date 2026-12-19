@@ -185,7 +185,7 @@ test "Metal launch map: Qwen4 Metal 4 NAX launches are M5-only and non-NAX launc
             base_count += 1;
         }
     }
-    try std.testing.expectEqual(@as(usize, 53), nax_count);
+    try std.testing.expectEqual(@as(usize, 65), nax_count);
     try std.testing.expectEqual(@as(usize, 41), q8_count);
     try std.testing.expectEqual(@as(usize, 51), base_count);
     try std.testing.expectEqual(@as(usize, 1), df_nax_count);
@@ -303,4 +303,24 @@ test "Metal launch map: gguf row projection launches resolve on every Metal GPU"
         try std.testing.expect(launches.supported(.{ .units = true }, d));
     }
     try std.testing.expectEqual(@as(usize, 12), count);
+}
+
+test "Metal launch map: Qwen4 zero-sync MTP chain and adaptive QSA split-K support M1-M5" {
+    var mtp_count: usize = 0;
+    var splitk_count: usize = 0;
+    for (registry.all_metal) |d| {
+        if (std.mem.startsWith(u8, d.name, "qwen4-native mtp-chain ")) {
+            try launches.requireMapped(d);
+            try std.testing.expect(launches.supported(.{ .units = false }, d));
+            try std.testing.expect(launches.supported(.{ .units = true }, d));
+            mtp_count += 1;
+        } else if (std.mem.startsWith(u8, d.name, "qwen4-native qsa-splitk ")) {
+            try launches.requireMapped(d);
+            try std.testing.expect(launches.supported(.{ .units = false }, d));
+            try std.testing.expect(launches.supported(.{ .units = true }, d));
+            splitk_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), mtp_count);
+    try std.testing.expectEqual(@as(usize, 2), splitk_count);
 }

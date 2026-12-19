@@ -80,6 +80,7 @@ test {
     _ = prompt_scratch;
     _ = dspark;
     _ = dspark_plan;
+    _ = rope;
     _ = pass;
     _ = tree;
     _ = vision;
@@ -89,6 +90,7 @@ test {
     _ = @import("round_prof.zig");
     _ = pool;
     _ = pool_bufs;
+    _ = pipelines.topk_bounded;
     _ = model_weights;
     _ = serve;
 }

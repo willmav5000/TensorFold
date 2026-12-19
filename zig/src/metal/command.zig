@@ -14,9 +14,11 @@ const sys = @import("sys");
 /// The host's wait for one command buffer: ten minutes, far past any healthy pass, then it fails by name.
 pub const wait_ms: u64 = 600_000;
 
-fn monotonicMs() u64 {
+/// The wait bound's clock: awake time only. macOS's CLOCK_MONOTONIC runs on while the Mac sleeps.
+fn awakeMs() u64 {
+    const id = if (@import("builtin").os.tag.isDarwin()) sys.c.CLOCK.UPTIME_RAW else sys.c.CLOCK.MONOTONIC;
     var t: sys.c.timespec = undefined;
-    _ = sys.c.clock_gettime(sys.c.CLOCK.MONOTONIC, &t);
+    _ = sys.c.clock_gettime(id, &t);
     return @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
 }
 
@@ -173,11 +175,11 @@ pub const CommandBuffer = struct {
         if (self.slot()) |s| {
             if (!s.waitWithin(self.use, ms)) return error.MetalCommandTimeout;
         } else {
-            const t0 = monotonicMs();
+            const t0 = awakeMs();
             while (true) {
                 const now = self.status();
                 if (now == .completed or now == .@"error") break;
-                if (monotonicMs() -| t0 > ms) return error.MetalCommandTimeout;
+                if (awakeMs() -| t0 > ms) return error.MetalCommandTimeout;
                 const t: sys.c.timespec = .{ .sec = 0, .nsec = 20_000 };
                 _ = sys.c.nanosleep(&t, null);
             }
@@ -247,6 +249,16 @@ pub const BlitEncoder = struct {
     pub fn copy(self: BlitEncoder, from: Buffer, from_offset: usize, to: Buffer, to_offset: usize, size: usize) void {
         if (self.slot()) |s| return s.copy(self.id, from.id, from_offset, to.id, to_offset, size);
         objc.msg(void, self.id, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:", .{ from.id, from_offset, to.id, to_offset, size });
+    }
+
+    pub fn waitForFence(self: BlitEncoder, fence: Id) void {
+        self.waitForFenceWith(objc, fence);
+    }
+
+    fn waitForFenceWith(self: BlitEncoder, comptime runtime: type, fence: Id) void {
+        if (self.slot() != null)
+            return runtime.msg(void, self.id, "waitForFence:beforeEncoderStages:", .{ fence, metal4.stage_blit });
+        runtime.msg(void, self.id, "waitForFence:", .{fence});
     }
 
     pub fn fill(self: BlitEncoder, buffer: Buffer, offset: usize, size: usize, value: u8) void {
@@ -337,9 +349,13 @@ pub const ComputeEncoder = struct {
     }
 
     pub fn waitForFence(self: ComputeEncoder, fence: Id) void {
+        self.waitForFenceWith(objc, fence);
+    }
+
+    fn waitForFenceWith(self: ComputeEncoder, comptime runtime: type, fence: Id) void {
         if (self.slot() != null)
-            return objc.msg(void, self.id, "waitForFence:beforeEncoderStages:", .{ fence, metal4.stage_dispatch });
-        objc.msg(void, self.id, "waitForFence:", .{fence});
+            return runtime.msg(void, self.id, "waitForFence:beforeEncoderStages:", .{ fence, metal4.stage_dispatch });
+        runtime.msg(void, self.id, "waitForFence:", .{fence});
     }
 
     /// Later dispatches see every buffer write before this point (concurrent encoders).
@@ -391,7 +407,57 @@ pub const ComputeEncoder = struct {
 };
 
 test "Metal submission: target and draft dispatches keep their order across fences" {
-    try @import("command_recording_test.zig").check(ComputeEncoder);
+    try @import("command_recording_test.zig").check(ComputeEncoder, BlitEncoder);
+}
+
+test "Metal submission stages: Metal 4 compute waits before dispatch and blit waits before blit" {
+    const Fake = struct {
+        const Call = struct { target: usize, selector: []const u8, fence: usize, stages: ?usize };
+        var calls: [4]Call = undefined;
+        var len: usize = 0;
+
+        fn msg(comptime Ret: type, target: anytype, comptime name: [:0]const u8, args: anytype) Ret {
+            comptime std.debug.assert(Ret == void);
+            calls[len] = .{
+                .target = @intFromPtr(target),
+                .selector = name,
+                .fence = @intFromPtr(args[0]),
+                .stages = if (args.len == 2) args[1] else null,
+            };
+            len += 1;
+        }
+    };
+    var enc_obj: u8 = 0;
+    var fence_obj: u8 = 0;
+    const enc_id: Id = @ptrCast(&enc_obj);
+    const fence_id: Id = @ptrCast(&fence_obj);
+    var slot: metal4.Slot = undefined;
+    Fake.len = 0;
+    (ComputeEncoder{ .id = enc_id }).waitForFenceWith(Fake, fence_id);
+    (BlitEncoder{ .id = enc_id }).waitForFenceWith(Fake, fence_id);
+    (ComputeEncoder{ .id = enc_id, .m4 = &slot }).waitForFenceWith(Fake, fence_id);
+    (BlitEncoder{ .id = enc_id, .m4 = &slot }).waitForFenceWith(Fake, fence_id);
+    try std.testing.expectEqual(@as(usize, 4), Fake.len);
+    for (Fake.calls[0..2]) |call| {
+        try std.testing.expectEqual(@intFromPtr(enc_id), call.target);
+        try std.testing.expectEqualStrings("waitForFence:", call.selector);
+        try std.testing.expectEqual(@intFromPtr(fence_id), call.fence);
+        try std.testing.expectEqual(@as(?usize, null), call.stages);
+    }
+    try std.testing.expectEqualStrings("waitForFence:beforeEncoderStages:", Fake.calls[2].selector);
+    try std.testing.expectEqual(@as(?usize, metal4.stage_dispatch), Fake.calls[2].stages);
+    try std.testing.expectEqualStrings("waitForFence:beforeEncoderStages:", Fake.calls[3].selector);
+    try std.testing.expectEqual(@as(?usize, metal4.stage_blit), Fake.calls[3].stages);
+}
+
+test "Metal wait: the bound counts awake time, not time the Mac slept" {
+    if (!@import("builtin").os.tag.isDarwin()) return error.SkipZigTest;
+    // CLOCK_MONOTONIC would add every second this Mac slept since boot: a sleep mid-wait would read as a hung GPU.
+    var t: sys.c.timespec = undefined;
+    _ = sys.c.clock_gettime(sys.c.CLOCK.UPTIME_RAW, &t);
+    const up = @as(u64, @intCast(t.sec)) * 1000 + @as(u64, @intCast(t.nsec)) / 1_000_000;
+    const awake = awakeMs();
+    try std.testing.expect(awake >= up and awake - up < 1000);
 }
 
 test "Metal blit fills cover long buffers and high offsets without wrapping" {

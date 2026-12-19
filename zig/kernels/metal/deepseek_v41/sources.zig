@@ -20,7 +20,15 @@ pub const csa2_nax = @embedFile("csa2_attn_nax.metal");
 /// DeepSeek V4.1 DSpark bidirectional block attention sharing KV loads across block rows.
 pub const dspark_attn = @embedFile("dspark_attn.metal");
 /// DeepSeek V4.1's copy of Kimi's expert plan, chains and combine: the E8M0 scale over its full range.
-pub const experts_kimi = @embedFile("experts_kimi.metal");
+pub const experts_kimi =
+    "#include <metal_stdlib>\nusing namespace metal;\n" ++
+    "#define TF_MXFP4_E8M0_FULL 1\n" ++
+    "#define TF_MXFP4_ROUTE_PLAN tf_dsv41_route_plan\n" ++
+    "#define TF_MXFP4_XP_COMBINE tf_dsv41_xp_combine\n" ++
+    "#define TF_MXFP4_XP_COMBINE_NAME \"tf_dsv41_xp_combine\"\n" ++
+    "#define TF_MXFP4_XP_COMBINE_F32_NAME \"tf_dsv41_xp_combine_f32\"\n" ++
+    @embedFile("../core/fp4_e8m0.h") ++ "\n" ++
+    @embedFile("../core/mxfp4_experts.h");
 /// DeepSeek V4.1's routed-expert gate/up (clamped SwiGLU, the reference's activation rounding) over the copy.
 pub const experts = @embedFile("experts.metal");
 /// DeepSeek V4.1's routed experts over EXL3 trellises: the slots' dots and the gate/up epilogue (after core EXL3).
@@ -32,6 +40,8 @@ pub const xmma = @embedFile("experts_mma.metal");
 pub const xunits = @embedFile("experts_units.metal");
 /// DeepSeek-V4.1 sparse-attention indexer top-512 over fp32 score rows.
 pub const topk512 = @embedFile("topk512.metal");
+/// The same top-512 of long rows, appended to topk512: chunk bounds, then the keys at or above the 512th bound.
+pub const topk512_bounded = topk512 ++ @embedFile("topk512_bounded.metal");
 pub const glue = @embedFile("glue.metal");
 /// DeepSeek V4.1 decode launches that split or fuse the phase-1 glue at the same bits (deepseek_v41/fused.metal).
 pub const fused = segs_h ++ @embedFile("fused.metal");
@@ -47,7 +57,7 @@ pub const gate_fast = @embedFile("gate_fast.metal");
 /// DeepSeek-V4.1 candidate blocks: block maxima, the newest block pinned, an exact top-2048 as a byte mask.
 pub const cand = segs_h ++ @embedFile("cand.metal");
 /// DeepSeek V4.1's indexer scores: FP4 query and key dots in one stated order, causal and block masks.
-pub const index = segs_h ++ @embedFile("index.metal");
+pub const index = segs_h ++ @embedFile("index.metal") ++ "\n" ++ @embedFile("index_nax.metal");
 /// DeepSeek V4.1 Engram: FP8 row dequantisation, F16 wkv, the gate and the residual add.
 pub const engram = @embedFile("engram.metal");
 /// DeepSeek-V4.1's MoE route: the top-k of sqrt(softplus(logit)) + bias, per row (deepseek_v41/route.metal).

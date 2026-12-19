@@ -8,6 +8,7 @@ const recipient_reply = @import("recipient_reply.zig");
 const tool_stream = @import("tool_stream.zig");
 const tool_parse = @import("tool_parse.zig");
 const tool_lfm2 = @import("tool_lfm2.zig");
+const tool_mistral = @import("tool_mistral.zig");
 const tool_ernie = @import("tool_ernie.zig");
 const log = @import("log.zig");
 const cached_tokens = @import("cached_tokens.zig");
@@ -45,6 +46,7 @@ pub const Generation = struct {
     ends: []const u32, // the request's end tokens: the model's, and a FIM reply's FIM end tokens (completion_fim.zig)
     max_tokens: u32,
     single: bool, // parallel_tool_calls: false: a cut call is no call, so its prose ends as the whole reply's does
+    loop_guard: bool = false,
     required: bool = false, // tool_choice "required" or a named function: the reply must call a tool
     call_end: bool = false, // Inkling 2's required call grammar: its end of message after a complete call ends the turn
     token_ids: bool, // "return_token_ids": the response's tensorfold block carries the reply's token ids
@@ -86,10 +88,10 @@ pub const Generation = struct {
         return g.grammar.ends(g.ignore_eos, g.ends, t);
     }
 
-    /// Whether the route's own tool parser would find a call, or a refused envelope, in `text` taken as the answer.
+    /// Whether the route's parser finds a call or refused envelope in `text` taken as the answer.
     fn callIn(g: *const Generation, text: []const u8) Allocator.Error!bool {
         if (g.tools.len == 0) return false;
-        const parsed = try tool_parse.parse(g.a, try tool_lfm2.dsml(g.a, try tool_ernie.dsmlFor(g.srv, g.a, text, g.tools, true), g.tools, true), g.tools, null);
+        const parsed = try tool_parse.parse(g.a, try tool_mistral.rewrite(g.a, try tool_lfm2.dsml(g.a, try tool_ernie.dsmlFor(g.srv, g.a, text, g.tools, true), g.tools, true), g.tools, true), g.tools, null);
         return parsed.calls != null or parsed.rejected_envelopes > 0;
     }
 
@@ -190,7 +192,7 @@ pub const Generation = struct {
             answer = split.answer;
         }
         // the answer only, so a call the reasoning mentions is not made
-        answer = try tool_lfm2.dsml(g.a, try tool_ernie.dsmlFor(g.srv, g.a, answer, g.tools, false), g.tools, false);
+        answer = try tool_mistral.rewrite(g.a, try tool_lfm2.dsml(g.a, try tool_ernie.dsmlFor(g.srv, g.a, answer, g.tools, false), g.tools, false), g.tools, false);
         const shown = if (g.calls != null) try reply_text.hideInto(g.a, &g.hidden, answer, false, true, reply_text.openersOf(g.srv.markers)) else answer;
         const vis = reply_text.heldBack(if (g.srv.info.capability(.reasoning)) reply_text.streamingVisible(shown) else shown, g.calls != null);
         const copied = @intFromPtr(vis.ptr) >= @intFromPtr(g.hidden.items.ptr) and @intFromPtr(vis.ptr) <= @intFromPtr(g.hidden.items.ptr) + g.hidden.items.len;
@@ -341,7 +343,7 @@ pub const Generation = struct {
             .cancelled => "cancelled",
             .failed => {
                 const said = if (m.message.len > 0) try a.dupe(u8, m.message) else "the reply failed";
-                // #2349: a scope known here whose store isn't (dropped while the request waited) is a 409, not a 400
+                // A known scope whose store was dropped while waiting returns status 409.
                 if (m.failure_code == .handover_not_loaded) return cx.handover(409, "handover_not_loaded", said);
                 return cx.other(said);
             },
@@ -382,8 +384,8 @@ pub const Generation = struct {
             content = h.content;
             reasoning = h.reasoning;
         }
-        if (native == null) content = try tool_lfm2.dsml(a, try tool_ernie.dsmlFor(g.srv, a, content, g.tools, true), g.tools, true);
-        // Recovery only when reasoning was asked: no tools, no grammar; the unclosed-think EOS text becomes content.
+        if (native == null) content = try tool_mistral.rewrite(a, try tool_lfm2.dsml(a, try tool_ernie.dsmlFor(g.srv, a, content, g.tools, true), g.tools, true), g.tools, true);
+        // Recover unclosed-think EOS text as content only with requested reasoning, no tools and no grammar.
         const recovered = g.recover and g.thinking and reasons and reasoning != null and
             reply_text.pyStrip(content).len == 0 and
             g.endedOnEos(reason, raw, stopped) and
@@ -434,7 +436,7 @@ pub const Generation = struct {
             log.line("warning: dropped {d} malformed, unoffered or unfinished Inkling 2 tool calls", .{n.rejected_calls});
             try runtime.put(a, "rejected_tool_calls", try json.intValue(a, n.rejected_calls));
         };
-        // a bare Inkling 2 reply's envelopes kept as content, reported and counted as the shared route reports them
+        // Count and report a bare Inkling 2 reply's kept envelopes as the shared route does.
         if (inkling) if (native) |n| if (n.kept) |kept| {
             log.line("warning: kept {d} malformed or unoffered tool envelopes as content", .{kept.rejected_envelopes});
             g.srv.metrics.keptToolCalls(g.srv.io, kept.kept_unoffered, kept.kept_malformed);
@@ -456,7 +458,7 @@ pub const Generation = struct {
         try runtime.put(a, "token_sha", .{ .string = try a.dupe(u8, &sha) });
         const sha256 = @import("tokens.zig").tokenSha256(g.collected.items);
         try runtime.put(a, "token_sha256", .{ .string = try a.dupe(u8, &sha256) });
-        // "return_token_ids": the reply's tokens, the same slice the shas above hash, so ids and sha cannot disagree
+        // "return_token_ids" uses the same reply token slice as the hashes above.
         if (g.token_ids) {
             const reply_ids = try a.alloc(Value, g.collected.items.len);
             for (g.collected.items, reply_ids) |t, *slot| slot.* = try json.intValue(a, t);

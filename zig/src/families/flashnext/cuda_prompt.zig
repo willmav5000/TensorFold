@@ -80,6 +80,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             table: embed.Table,
             mixer: HcW,
             head_q: Q4,
+            head_screen: ?*@import("cuda_head_screen.zig").NS(S).Screen = null, // TF_FLASHNEXT_HEAD_SCREEN of BF16 head
             eos: i64,
             layers: [layers_n]Layer,
             n_layers: usize,
@@ -88,6 +89,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             ngram: ple.Ngram,
             /// The pass's scratch, grown to the widest chunk run.
             batch_s: ?batch.Scratch = null,
+            /// The next prompt pass's n-gram rows, gathered on a host thread during the pass before it.
+            ahead: @import("cuda_ple_next.zig").NS(S).Next = .{},
             /// A trainer's pass rows (0: none): hc_part holds hc_sk slices of each.
             keep_rows: usize = 0,
             /// Block scores for the sparse rows of an attention block, grown to the longest sequence's need.
@@ -139,6 +142,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 e.round_graph = .{};
                 e.graphs = .{};
                 e.loop = null;
+                e.head_screen = null;
+                e.ahead = .{}; // created memory is undefined: no gather in flight
                 errdefer for (e.layers[0..e.n_layers]) |*l| l.free(gpa);
                 e.model_dir = try gpa.dupe(u8, model_dir);
                 errdefer gpa.free(e.model_dir);
@@ -162,8 +167,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 e.mixer = try loadHc(gpa, driver, &e.store, "language_model.model.hyper_connection_mixer", false);
                 errdefer e.mixer.free();
                 const head_tensor = try e.store.tensor("language_model.lm_head.weight");
+                var want_screen = false;
                 if (head_tensor.dtype == .bf16) {
                     if (!head_tensor.is(.bf16, &.{ vocab, dims })) return error.UnexpectedTensor;
+                    want_screen = !try @import("cuda_head.zig").enabled() and try @import("cuda_head_screen.zig").NS(S).enabled();
                     e.head_q = try @import("cuda_projection.zig").dense(gpa, driver, if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, rank) else head_tensor);
                 } else if (head_tensor.dtype == .f8_e4m3 or head_tensor.dtype == .u8) {
                     e.head_q = try @import("cuda_projection_load.zig").NS(S).loadHead(gpa, driver, &e.store, vocab, dims, world, rank);
@@ -181,6 +188,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     e.head_q = try uploadQ4(gpa, driver, head_w.w, head_w.s, head_w.b, vocab, dims / 8);
                 }
                 errdefer e.head_q.free();
+                if (want_screen) e.head_screen = try @import("cuda_head_screen.zig").NS(S).Screen.init(gpa, driver, head_tensor.bytes);
+                errdefer if (e.head_screen) |sc| sc.deinit(gpa);
                 var pack_mod = try cuda.Module.load(driver, cuda.kernels.experts_pack);
                 defer pack_mod.unload();
                 const pack_fn = try pack_mod.function(weights.pack_symbol);
@@ -229,6 +238,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 return e;
             }
             pub fn deinit(e: *Engine) void {
+                e.ahead.deinit(e.gpa); // its thread reads the n-gram table
                 if (e.prof) |*p| p.deinit();
                 e.round_graph.clear();
                 e.graphs.clear(e.gpa);
@@ -240,6 +250,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                 e.ngram.deinit();
                 for (e.layers[0..e.n_layers]) |*l| l.free(e.gpa);
                 e.head_q.free();
+                if (e.head_screen) |sc| sc.deinit(e.gpa);
                 e.mixer.free();
                 e.table.deinit();
                 e.store.deinit();
@@ -275,7 +286,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             /// The resident weights a pass reads, with the taught layers' pockets.
             pub fn model(e: *Engine) batch.Model {
                 const m = e.pockets.mask();
-                return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null, .loop = e.loop };
+                return .{ .table_w = e.table.w.ptr, .table_s = e.table.s.ptr, .table_b = e.table.b.ptr, .table_dense = e.table.dense, .collective = e.collective, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .screen = e.head_screen, .ngram = &e.ngram, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null, .loop = e.loop };
             }
 
             /// The weights a pass of streams that read the model as shipped reads (untaught): the pockets left out.
@@ -408,6 +419,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     .m = if (seq.untaught) e.shipped() else e.model(),
                     .seq = seq.view(scores),
                     .hooks = hooks,
+                    .ahead = &e.ahead,
                     .prof = if (e.prof) |*p| p else null,
                 };
                 if (e.prof == null and try @import("cuda_prompt_windows.zig").NS(S).forwardGraph(e, Tri, &p, seq, ids, hooks)) return;
@@ -421,6 +433,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
                     defer ahead.join();
                     p.hooks.logits = if (last) hooks.logits else .none;
                     p.hooks.streams = if (hooks.streams != 0) hooks.streams + at * wide * 2 else 0;
+                    p.hooks.next = if (last) hooks.next else ids[at + n ..][0..@min(s.cap, ids.len - at - n)];
                     p.hooks.taps.dst = if (hooks.taps.dst != 0) hooks.taps.dst + at * @as(usize, hooks.taps.count) * dims * 2 else 0;
                     try p.chunk(ids[at..][0..n], seq.fed + at, if (last and hooks.logits != .none and hooks.host_logits) seq.logits else null);
                     at += n;
@@ -432,7 +445,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
             /// A stream's window in a shared pass and the pass over several (cuda_prompt_windows.zig).
             pub const Window = @import("cuda_prompt_windows.zig").NS(S).Window;
             pub const windows = @import("cuda_prompt_windows.zig").NS(S).windows;
+            pub const windowsBest = @import("cuda_prompt_windows.zig").NS(S).windowsBest;
             pub const windowsWithTaps = @import("cuda_prompt_windows.zig").NS(S).windowsWithTaps;
+            pub const windowsWithTapsBest = @import("cuda_prompt_windows.zig").NS(S).windowsWithTapsBest;
 
             /// One decode round: each of `seqs` takes its token of `ids` in one batched pass; scores as if alone.
             pub fn round(e: *Engine, comptime Tri: type, tri: Tri, seqs: []const *Seq, ids: []const u32, out: u64) !void {
@@ -558,6 +573,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
         pub const chunkRows = chunks.chunkRows;
 
         test {
+            _ = @import("cuda_head_screen.zig").NS(S);
             _ = @import("cuda_sequence_completion_test.zig").NS(S);
             _ = @import("cuda_prompt_alloc.zig");
             _ = @import("cuda_prompt_test.zig").NS(S);

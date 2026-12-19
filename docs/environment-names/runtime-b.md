@@ -60,6 +60,7 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_QWEN35_METAL_KV_PAGES` | release, tool, test | other |
 | `TF_QWEN35_METAL_SERIAL` | release, tool, test | other |
 | `TF_QWEN3_CUDA_ONE_ROW` | release, tool, test | other |
+| `TF_QWEN4_AGG_PREFILL` | release, tool, test | other |
 | `TF_QWEN4_CUDA_EXL3` | release, tool, test | other |
 | `TF_QWEN4_CUDA_EXL3_ITEMS` | release, tool, test | other |
 | `TF_QWEN4_CUDA_EXL3_OVERLAP` | release, tool, test | other |
@@ -73,11 +74,13 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_Q4_ROWPAR_QKN` | release, tool, test | other |
 | `TF_QWEN4_METAL_GPU_SAMPLE_VERIFY` | release, tool, test | other |
 | `TF_QWEN4_METAL_PROJECTION` | release, tool, test | other |
+| `TF_QWEN4_MTP_GPU_CHAIN` | release, tool, test | other |
 | `TF_QWEN4_PREFILL_INVARIANT` | release, tool, test | other |
 | `TF_QWEN4_PROFILE` | release, tool, test | logs |
 | `TF_QWEN4_NAX_HC_PAIR` | release, tool, test | other |
 | `TF_QWEN4_NAX_OPROJ_HC` | release, tool, test | other |
 | `TF_QWEN4_Q8_BACKBONE` | release, tool, test | other |
+| `TF_QWEN4_QSA_SPLITK_ADAPT` | release, tool, test | other |
 | `TF_QWEN4_SSD_SPARSE_STATE` | release, tool, test | other |
 | `TF_QWEN4_TFP6_PREFILL_ROWS` | release, tool, test | other |
 | `TF_QWEN4_TFP6_TIGHT_TILES` | release, tool, test | other |
@@ -158,6 +161,7 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_TAP_DIAG` | release, tool, test | logs |
 | `TF_TEST_RECEIPTS` | test | logs |
 | `TF_TFQ5_SHAPE_SPLIT` | release, tool, test | other |
+| `TF_THOR_UNION` | tool, test | other |
 | `TF_TIMING` | release, tool, test | logs |
 | `TF_TP_ALLOW_HOST_ONLY` | tool | other |
 | `TF_TP_DEVICE` | release, tool, test | other |

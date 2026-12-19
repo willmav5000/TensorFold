@@ -37,8 +37,8 @@ pub const LoadOptions = struct {
     prefill_tensorops: bool = false,
     /// TF_DSV41_EXL3_REGLEAN: the register-lean exact slot kernels on Apple10+ GPUs (default off).
     reglean: bool = false,
-    /// TF_EXL3_FAST_DECODE: 1-8-row compensated TwoSum mul1 SWAR dense and shared decode; 0 keeps the exact path.
-    fast_decode: bool = false,
+    /// TF_EXL3_FAST_DECODE: compensated-TwoSum mul1 SWAR 1-8-row decode; default on; =0 exact.
+    fast_decode: bool = true,
 };
 
 pub const Pipes = struct {
@@ -90,7 +90,16 @@ pub const Pipes = struct {
             null;
         errdefer if (tom) |*tp| tp.deinit();
         if (fail_after_fast) return error.InjectedLoadFailure;
-        var fd: ?x3_fd.Pipelines = if (opts.fast_decode) try x3_fd.Pipelines.load(device) else null;
+        var fd: ?x3_fd.Pipelines = null;
+        if (opts.fast_decode) {
+            fd = x3_fd.Pipelines.load(device) catch |err| switch (err) {
+                error.UnsupportedExl3Simd => blk: {
+                    std.log.warn("dsv41 metal: fast decode kernels unavailable; using the exact EXL3 lane", .{});
+                    break :blk null;
+                },
+                else => return err,
+            };
+        }
         errdefer if (fd) |*q| q.deinit();
         return .{ .proj = rows, .gate_up = pair, .experts = ex_p, .fast = fp, .tensorops = to, .tensorops_moe = tom, .fast_decode = fd };
     }
@@ -218,6 +227,7 @@ fn projExact(p: *const Pipes, e: mtl.ComputeEncoder, m: Matrix, in: Ref, out: Re
         const n = @min(step, rows - r);
         const rs: x3.Rows = .{ .count = n, .x_stride = m.k, .y_stride = m.n, .output = if (f32_out) .f32 else .bf16 };
         try x3.encode(&p.proj, e, m, view(at(in, r * m.k * 2)), view(at(out, r * m.n * ob)), view(scratch), rs);
+        if (r + step < rows) e.barrier();
     }
 }
 
@@ -274,6 +284,7 @@ pub fn gateUp(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, in
             if (rows >= 16 and x3_to.supports(w1, rows, rs) and x3_to.supports(w3, rows, rs)) {
                 _ = try x3_to.encodeDense(to, e, w1, view(in), view(y), rs);
                 _ = try x3_to.encodeDense(to, e, w3, view(in), view(yq), rs);
+                e.barrier();
                 x3_to_moe.encodeSwigluActq(moe, e, view(y), view(yq), view(y), view(yq), rows, @intCast(w1.n), limit);
                 return;
             }
@@ -291,6 +302,7 @@ pub fn gateUp(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, in
         const rs: x3.Rows = .{ .count = n, .x_stride = w1.k, .y_stride = w1.n };
         const yo = r * w1.n * 2;
         try x3.gate_up.encode(&p.proj, &p.gate_up, e, w1, w3, view(at(in, r * w1.k * 2)), view(at(y, yo)), view(at(yq, yo)), view(scratch), rs, limit);
+        if (r + max_rows < rows) e.barrier();
     }
 }
 
@@ -298,6 +310,7 @@ pub fn gateUp(p: *const Pipes, e: mtl.ComputeEncoder, w1: Matrix, w3: Matrix, in
 pub fn experts(p: *const Pipes, e: mtl.ComputeEncoder, in: Ref, t: xe.Tables, r: xe.Route, act: Ref, out: Ref, scratch: Ref, c: xe.Call, limit: f32) !void {
     try xe.check(c, t);
     xe.up(&p.experts, e, cast(in), t, r, cast(act), cast(scratch), c, limit);
+    e.barrier();
     xe.down(&p.experts, e, cast(act), t, r, cast(out), cast(scratch), c);
 }
 
@@ -492,7 +505,7 @@ test "an EXL3 config's scratch holds its widest launch and the release's takes n
 test "EXL3 scratch caps the vocab head and exact experts at 16 rows" {
     const c: Config = .{};
     try std.testing.expectEqual(false, (LoadOptions{}).prefill_tensorops);
-    try std.testing.expectEqual(false, (LoadOptions{}).fast_decode);
+    try std.testing.expectEqual(true, (LoadOptions{}).fast_decode);
     const bytes = try scratchBytes(&c);
     try std.testing.expectEqual(@as(usize, 34_209_792), bytes);
     try std.testing.expect(bytes < 40 * 1024 * 1024);
@@ -503,4 +516,9 @@ test "EXL3 scratch caps the vocab head and exact experts at 16 rows" {
     try std.testing.expectEqual(@as(u32, 1), try chunkRows(c.hidden, c.vocab, 1, one_row));
     try std.testing.expectEqual(head_max_rows, try chunkRows(c.hidden, c.vocab, 32, try x3.scratchBytes(c.hidden, c.vocab, 16)));
     try std.testing.expectError(error.ScratchTooSmall, chunkRows(c.hidden, c.vocab, max_rows, 0));
+}
+
+test "EXL3 fast decode default is on and 0 opts out" {
+    try std.testing.expect((LoadOptions{}).fast_decode);
+    try std.testing.expect(!(LoadOptions{ .fast_decode = false }).fast_decode);
 }

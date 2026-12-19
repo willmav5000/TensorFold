@@ -4,6 +4,14 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- Sanitize apostrophes in compile-time zig test --test-filter args so Windows response files do not break when native CUDA test graphs exceed 32 KiB (#10711)
+
+- Synthesize Tekken v15 tokenizer.json for xgrammar and add Mistral v15 tool grammar (Carries #10680) (#10710)
+
+- Fix Xcode 26.6 Metal 4 cooperative_tensor compile failure in nemochonk/dsa_nax.metal (#10708)
+
+- metal(core): share FLUX.2 fp32 VAE kernels across idol_vae and moss_image_decoder (Carries #10534) (#10721)
+
 - Share duplicated Metal vision helpers across vision encoders via vision_glue (Carries #10671) (#10697)
 
 - dsv41(metal4): add 0-ULP Metal 4 NAX 64x64x32 prefill indexer and lossless LBF11 BF16 LM head (#10685)
